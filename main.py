@@ -19,6 +19,7 @@ from fastapi import Header
 from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel
 from croniter import croniter
+from typing import Optional
 
 def send_brevo_email(to_email: str, subject: str, html_content: str):
     api_key = os.environ.get("BREVO_API_KEY")
@@ -574,18 +575,26 @@ async def manual_extract_finance(memory_id: str, current_user_id: str = Depends(
     return {"status": "success", "message": f"Successfully extracted {len(inserted)} transaction(s).", "transactions": inserted}
 
 @app.get("/api/memories")
-async def get_all_memories(current_user_id: str = Depends(get_current_user)):
+async def get_all_memories(
+    limit: Optional[int] = None,
+    offset: int = 0,
+    current_user_id: str = Depends(get_current_user)
+):
     try:
-        # Fetch the top 100 recent memories (we exclude the embedding array to save bandwidth)
-        response = supabase_client.table("memories") \
-            .select("id, raw_text, created_at, source, is_starred") \
+        query = supabase_client.table("memories") \
+            .select("id, raw_text, created_at, source, is_starred", count="exact") \
             .eq("user_id", current_user_id) \
-            .select("id, raw_text, created_at, source, is_starred") \
-            .order("id", desc=True) \
-            .limit(100) \
-            .execute()
+            .order("created_at", desc=True)
             
-        return {"status": "success", "results": response.data}
+        if limit is not None:
+            query = query.range(offset, offset + limit - 1)
+            
+        response = query.execute()
+        return {
+            "status": "success", 
+            "results": response.data,
+            "total_count": response.count if response.count is not None else len(response.data)
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
 
