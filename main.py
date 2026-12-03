@@ -6,7 +6,10 @@ import time
 import traceback
 import requests
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form, Depends, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from standardwebhooks.webhooks import Webhook
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from groq import AsyncGroq
@@ -50,6 +53,27 @@ def send_brevo_email(to_email: str, subject: str, html_content: str):
 load_dotenv()
 
 app = FastAPI()
+
+@app.exception_handler(StarletteHTTPException)
+async def log_http_exception(request: Request, exc: StarletteHTTPException):
+    if exc.status_code >= 500:
+        print(
+            f"HTTP {exc.status_code} Error ({request.method} {request.url.path}): {exc.detail}",
+            flush=True,
+        )
+    return await http_exception_handler(request, exc)
+
+@app.exception_handler(Exception)
+async def log_unhandled_exception(request: Request, exc: Exception):
+    print(
+        f"Unhandled Error ({request.method} {request.url.path}): {exc}",
+        flush=True,
+    )
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal Server Error: {str(exc)}"},
+    )
 
 security = HTTPBearer()
 
@@ -100,6 +124,18 @@ supabase_admin: Client = create_client(supabase_url, supabase_service_key)
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok"}
+
+def generate_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
+    """Generate a 768-dimensional Gemini embedding vector for the given text."""
+    embedding_result = genai_client.models.embed_content(
+        model="gemini-embedding-001",
+        contents=text,
+        config=types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=768,
+        ),
+    )
+    return embedding_result.embeddings[0].values
 
 import firebase_admin
 from firebase_admin import credentials, messaging
@@ -722,18 +758,9 @@ async def store_text_memory(request: TextMemoryRequest, background_tasks: Backgr
         
     try:
         # 1. Generate vector embedding via the Gemini SDK
-        embedding_result = genai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=raw_text,
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=768 
-            )
-        )
-        
-        text_embedding = embedding_result.embeddings[0].values
+        text_embedding = generate_embedding(raw_text, task_type="RETRIEVAL_DOCUMENT")
 
-        # 2. Store into Supabase Table
+        # 2. Store into Supabase Table via admin client (user_id set from verified auth token)
         data = {
             "user_id": current_user_id,
             "raw_text": raw_text,
@@ -741,7 +768,9 @@ async def store_text_memory(request: TextMemoryRequest, background_tasks: Backgr
             "source": request.source
         }
         
-        response = supabase_client.table("memories").insert(data).execute()
+        response = supabase_admin.table("memories").insert(data).execute()
+        if not response.data:
+            raise HTTPException(status_code=500, detail="Failed to insert memory into database.")
         memory_id = response.data[0]["id"]
 
         # Run the LLM extractors synchronously to return complete state to frontend
@@ -758,7 +787,11 @@ async def store_text_memory(request: TextMemoryRequest, background_tasks: Backgr
             "message": "Memory saved and fully processed."
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error storing text memory for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Server Pipeline Error: {str(e)}")
 
 # This endpoint handles just the transcription (allows user to review before saving)
@@ -841,19 +874,9 @@ async def transcribe_and_store_audio(
         # text_embedding = embedding_model.encode(raw_text).tolist()
 
         # Generate vector embedding via the new Gemini SDK
-        embedding_result = genai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=raw_text,
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=768 # Matches your Supabase table perfectly
-            )
-        )
-        
-        # The new SDK returns an object, not a dictionary
-        text_embedding = embedding_result.embeddings[0].values
+        text_embedding = generate_embedding(raw_text, task_type="RETRIEVAL_DOCUMENT")
 
-        # 3. Store into Supabase Table
+        # 3. Store into Supabase Table via admin client (user_id set from verified auth token)
         data = {
             "user_id": current_user_id,
             "raw_text": raw_text,
@@ -861,7 +884,9 @@ async def transcribe_and_store_audio(
             "source": "audio"
         }
         
-        response = supabase_client.table("memories").insert(data).execute()
+        response = supabase_admin.table("memories").insert(data).execute()
+        if not response.data:
+            raise HTTPException(status_code=500, detail="Failed to insert audio memory into database.")
 
         memory_id = response.data[0]["id"]
 
@@ -879,7 +904,11 @@ async def transcribe_and_store_audio(
             "message": "Audio saved and fully processed."
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error storing audio memory for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Server Pipeline Error: {str(e)}")
 
 # This endpoint takes a natural language query, converts it to a vector, and retrieves relevant memories from Supabase.
@@ -889,28 +918,16 @@ async def search_memories(q: str, current_user_id: str = Depends(get_current_use
         raise HTTPException(status_code=400, detail="Search query cannot be empty.")
         
     try:
-        # 1. Convert the plain-text search query into a vector match string
-        # query_vector = embedding_model.encode(q.strip()).tolist()
-
-        # Convert search query to vector
-        query_result = genai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=q.strip(),
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_QUERY",
-                output_dimensionality=768
-            )
-        )
-        
-        query_vector = query_result.embeddings[0].values
+        # 1. Convert search query to vector
+        query_vector = generate_embedding(q.strip(), task_type="RETRIEVAL_QUERY")
         
         # 2. Match the vector against your database using the RPC function we just saved
-        response = supabase_client.rpc(
+        response = supabase_admin.rpc(
             "match_memories",
             {
                 "query_embedding": query_vector,
                 "match_threshold": 0.2,
-            "filter_user_id": current_user_id,  # Captures relevant matches
+                "filter_user_id": current_user_id,  # Captures relevant matches
                 "match_count": 3         # Return the top 3 most relevant items
             }
         ).execute()
@@ -920,7 +937,11 @@ async def search_memories(q: str, current_user_id: str = Depends(get_current_use
             "query": q,
             "results": response.data
         }
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error searching memories for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Search Engine Error: {str(e)}")
 
 # This endpoint is designed to be triggered by a secure cron job every hour. It checks for any reminders that are due within the next hour and sends email notifications accordingly.
@@ -1233,18 +1254,22 @@ async def check_and_send_reminders(authorization: str = Header(None)):
 async def delete_memory(memory_id: str, current_user_id: str = Depends(get_current_user)):
     try:
         # Delete related extractions to keep ledger clean
-        supabase_admin.table("reminders").delete().eq("memory_id", memory_id).execute()
-        supabase_admin.table("transactions").delete().eq("memory_id", memory_id).execute()
+        supabase_admin.table("reminders").delete().eq("user_id", current_user_id).eq("memory_id", memory_id).execute()
+        supabase_admin.table("transactions").delete().eq("user_id", current_user_id).eq("memory_id", memory_id).execute()
         
         # Delete the row where the ID matches
-        response = supabase_client.table("memories").delete().eq("user_id", current_user_id).eq("id", memory_id).execute()
+        response = supabase_admin.table("memories").delete().eq("user_id", current_user_id).eq("id", memory_id).execute()
         
         # Supabase returns the deleted rows in response.data. If empty, it didn't exist.
         if not response.data:
             raise HTTPException(status_code=404, detail="Memory not found.")
             
         return {"status": "success", "message": f"Memory {memory_id} deleted."}
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error deleting memory {memory_id} for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
 
 class DeleteMemoriesRequest(BaseModel):
@@ -1257,14 +1282,18 @@ async def delete_multiple_memories(request: DeleteMemoriesRequest, current_user_
             return {"status": "success", "message": "No memories provided to delete."}
             
         # Delete related extractions for all IDs
-        supabase_admin.table("reminders").delete().in_("memory_id", request.ids).execute()
-        supabase_admin.table("transactions").delete().in_("memory_id", request.ids).execute()
+        supabase_admin.table("reminders").delete().eq("user_id", current_user_id).in_("memory_id", request.ids).execute()
+        supabase_admin.table("transactions").delete().eq("user_id", current_user_id).in_("memory_id", request.ids).execute()
         
         # Delete the memories
-        supabase_client.table("memories").delete().eq("user_id", current_user_id).in_("id", request.ids).execute()
+        supabase_admin.table("memories").delete().eq("user_id", current_user_id).in_("id", request.ids).execute()
             
         return {"status": "success", "message": f"Deleted {len(request.ids)} memories."}
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error deleting memories for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
 
 # Create a data model for the update request
@@ -1285,15 +1314,7 @@ async def update_memory(memory_id: str, request: UpdateMemoryRequest, background
             raise HTTPException(status_code=404, detail="Memory not found.")
 
         # 1. Generate a NEW vector embedding for the updated text
-        embedding_result = genai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=raw_text,
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=768
-            )
-        )
-        new_embedding = embedding_result.embeddings[0].values
+        new_embedding = generate_embedding(raw_text, task_type="RETRIEVAL_DOCUMENT")
 
         # 2. Update the row in Supabase via admin client (ownership already enforced via current_user_id filter)
         data = {
@@ -1464,18 +1485,10 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
         user_tz = timezone(timedelta(hours=offset_hours, minutes=offset_minutes))
 
         # 1. Convert the natural language question into a vector using the new GenAI SDK
-        query_result = genai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=q.strip(),
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_QUERY",
-                output_dimensionality=768
-            )
-        )
-        query_vector = query_result.embeddings[0].values
+        query_vector = generate_embedding(q.strip(), task_type="RETRIEVAL_QUERY")
 
         # 2. Search Supabase for the top 100 most relevant memories
-        semantic_response = supabase_client.rpc(
+        semantic_response = supabase_admin.rpc(
             "match_memories",
             {
                 "query_embedding": query_vector,
@@ -1487,14 +1500,14 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
         raw_semantic_notes = semantic_response.data or []
         
         # 3. Fetch the top 30 most recent memories for chronological context (keep at 30 to avoid old notes)
-        recent_response = supabase_client.table("memories").select("id, raw_text, created_at, is_starred").eq("user_id", current_user_id).order("created_at", desc=True).limit(30).execute()
+        recent_response = supabase_admin.table("memories").select("id, raw_text, created_at, is_starred").eq("user_id", current_user_id).order("created_at", desc=True).limit(30).execute()
         raw_recent_notes = recent_response.data or []
         
         # 3.5 Look up the 'is_starred' status for semantic matches
         all_ids = list(set([n["id"] for n in raw_semantic_notes] + [n["id"] for n in raw_recent_notes]))
         starred_map = {}
         if all_ids:
-            star_status_res = supabase_client.table("memories").select("id, is_starred").in_("id", all_ids).execute()
+            star_status_res = supabase_admin.table("memories").select("id, is_starred").eq("user_id", current_user_id).in_("id", all_ids).execute()
             for r in (star_status_res.data or []):
                 starred_map[r["id"]] = r.get("is_starred", False)
                 
@@ -1649,6 +1662,8 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
         }
 
     except Exception as e:
+        print(f"Error in chat endpoint for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"RAG Engine Error: {str(e)}")
 
 @app.get("/api/chat/status")
@@ -1691,9 +1706,11 @@ class StarMemoryRequest(BaseModel):
 @app.put("/api/memory/{memory_id}/star")
 async def toggle_star_memory(memory_id: str, request: StarMemoryRequest, current_user_id: str = Depends(get_current_user)):
     try:
-        response = supabase_client.table("memories").update({"is_starred": request.is_starred}).eq("user_id", current_user_id).eq("id", memory_id).execute()
+        response = supabase_admin.table("memories").update({"is_starred": request.is_starred}).eq("user_id", current_user_id).eq("id", memory_id).execute()
         return {"status": "success"}
     except Exception as e:
+        print(f"Error toggling star on memory {memory_id} for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
 
 @app.get("/api/reminders")
