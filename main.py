@@ -3,6 +3,7 @@
 import os
 import io
 import time
+import traceback
 import requests
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1276,41 +1277,49 @@ async def update_memory(memory_id: str, request: UpdateMemoryRequest, background
     raw_text = request.text.strip()
     if not raw_text:
         raise HTTPException(status_code=400, detail="Text cannot be empty.")
-        
+
     try:
+        # 0. Verify the memory exists and belongs to this user before calling embedding API
+        existing = supabase_admin.table("memories").select("id").eq("user_id", current_user_id).eq("id", memory_id).execute()
+        if not existing.data:
+            raise HTTPException(status_code=404, detail="Memory not found.")
+
         # 1. Generate a NEW vector embedding for the updated text
         embedding_result = genai_client.models.embed_content(
             model="gemini-embedding-001",
             contents=raw_text,
             config=types.EmbedContentConfig(
                 task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=768 
+                output_dimensionality=768
             )
         )
         new_embedding = embedding_result.embeddings[0].values
 
-        # 2. Update the row in Supabase
+        # 2. Update the row in Supabase via admin client (ownership already enforced via current_user_id filter)
         data = {
-            "user_id": current_user_id,
             "raw_text": raw_text,
             "embedding": new_embedding
         }
-        response = supabase_client.table("memories").update(data).eq("user_id", current_user_id).eq("id", memory_id).execute()
-        
+        response = supabase_admin.table("memories").update(data).eq("user_id", current_user_id).eq("id", memory_id).execute()
+
         if not response.data:
             raise HTTPException(status_code=404, detail="Memory not found.")
 
         # 3. Synchronize Extractions
         # Delete old extractions linked to this memory
-        supabase_admin.table("reminders").delete().eq("memory_id", memory_id).execute()
-        supabase_admin.table("transactions").delete().eq("memory_id", memory_id).execute()
-        
+        supabase_admin.table("reminders").delete().eq("user_id", current_user_id).eq("memory_id", memory_id).execute()
+        supabase_admin.table("transactions").delete().eq("user_id", current_user_id).eq("memory_id", memory_id).execute()
+
         # Re-run extractors in background on the fresh text
         background_tasks.add_task(extract_reminders, raw_text, memory_id, request.timezone_offset, current_user_id)
         background_tasks.add_task(extract_transactions, raw_text, memory_id, current_user_id)
 
         return {"status": "success", "message": "Memory updated and extractions resynced."}
+    except HTTPException:
+        raise
     except Exception as e:
+        print(f"Error updating memory {memory_id} for user {current_user_id}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Database Error: {str(e)}")
 
 # --- FINANCE MANAGER EXTENSION ---
@@ -2302,11 +2311,7 @@ async def dispatch_feature_notification(req: DispatchNotificationRequest, curren
         print(f"Warning: Failed to log notification to DB: {e}")
         raise HTTPException(status_code=500, detail="Failed to schedule notification. Please ensure admin_notifications_log table has 'status', 'scheduled_for', and 'target_screen' columns.")
 
-if __name__ == "__main__":
-    import uvicorn
-    # Read assigned port from cloud environment variable, fallback to 8000 locally
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False) # Turned off reload for production stabilityclass BulkUpdateTzRequest(BaseModel):
+class BulkUpdateTzRequest(BaseModel):
     new_timezone_offset: str
 
 @app.post("/api/reminders/bulk-update-timezone")
@@ -2352,3 +2357,9 @@ async def bulk_update_timezone(request: BulkUpdateTzRequest, current_user_id: st
         return {"status": "success", "updated_count": updated_count}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+if __name__ == "__main__":
+    import uvicorn
+    # Read assigned port from cloud environment variable, fallback to 8000 locally
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False) # Turned off reload for production stability
