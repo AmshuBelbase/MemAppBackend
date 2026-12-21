@@ -2517,6 +2517,98 @@ def _build_structured_chat_summary(
     return "\n".join(lines)
 
 
+import re
+
+
+def _format_chat_answer_for_plain_text(text: str) -> str:
+    """Ensure AI chat replies render cleanly in plain-text mobile bubbles (no tables or raw Markdown)."""
+    if not text:
+        return ""
+
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+
+    def _is_table_sep(line: str) -> bool:
+        s = line.strip()
+        if "|" not in s:
+            return False
+        stripped = s.replace("|", "").replace(":", "").replace("-", "").replace("_", "").replace(" ", "")
+        return len(stripped) == 0 and ("-" in s or "_" in s)
+
+    def _split_row(line: str) -> list[str]:
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in s.split("|")]
+
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+
+        # Convert markdown table block into clean bullet lines
+        if (
+            "|" in stripped
+            and i + 1 < len(lines)
+            and _is_table_sep(lines[i + 1])
+        ):
+            headers = _split_row(stripped)
+            i += 2  # skip header + separator
+            while i < len(lines) and "|" in lines[i].strip() and lines[i].strip():
+                if _is_table_sep(lines[i]):
+                    i += 1
+                    continue
+                cells = _split_row(lines[i])
+                if cells and any(cells):
+                    first = cells[0]
+                    rest = []
+                    for idx in range(1, len(cells)):
+                        val = cells[idx]
+                        if not val:
+                            continue
+                        hdr = headers[idx] if idx < len(headers) and headers[idx] else ""
+                        rest.append(f"{hdr}: {val}" if hdr else val)
+                    if rest:
+                        out.append(f"• {first} — {', '.join(rest)}")
+                    else:
+                        out.append(f"• {first}")
+                i += 1
+            continue
+
+        # Skip stray horizontal rules (---, ___, ===)
+        if re.fullmatch(r"[-_=]{3,}", stripped):
+            i += 1
+            continue
+
+        # Convert markdown headings (### Title -> Title:)
+        heading_match = re.match(r"^#{1,6}\s+(.*)$", stripped)
+        if heading_match:
+            title = heading_match.group(1).strip().rstrip(":")
+            out.append(f"{title}:" if title else "")
+            i += 1
+            continue
+
+        # Normalize bullet markers (- item / * item -> • item)
+        bullet_match = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
+        if bullet_match:
+            out.append(f"• {bullet_match.group(2).strip()}")
+            i += 1
+            continue
+
+        out.append(raw)
+        i += 1
+
+    cleaned = "\n".join(out)
+    # Strip markdown bold/italic/backticks cleanly without touching normal underscores in IDs/URLs
+    cleaned = cleaned.replace("**", "").replace("`", "")
+    cleaned = re.sub(r"__([^_]+)__", r"\1", cleaned)
+    # Collapse 3+ consecutive newlines down to 2
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 async def _process_chat_query(
     q: str,
     timezone_offset: str,
@@ -2759,6 +2851,13 @@ async def _process_chat_query(
         - Use any prior conversation turns provided before the latest question to resolve references and stay consistent on follow-ups.
         - Do not use overly robotic language. Do NOT mention that you are an AI or reading from a context block.
         - If the context lacks the needed details, say so honestly instead of guessing.
+        
+        Response Formatting (STRICT — rendered as plain text in a mobile chat bubble):
+        - NEVER use tables or tabular formatting. Do NOT use '|', '---', '___', '===' or ASCII borders/grids.
+        - NEVER use Markdown syntax such as '**', '__', '###', '#', or backticks.
+        - Respond using short plain paragraphs, or clear plain headings (e.g., "Top Expenses:") followed by concise bullet points starting with '• '.
+        - Keep each bullet short, readable, and explanatory—include specific numbers, amounts, dates, counts, percentages, or comparisons whenever possible.
+        - Leave a blank line between sections so the reply is easy to scan on a phone screen.
         {domain_rules_text}
         {structured_block}
         Retrieved Memories Context (top relevant & recent notes for detail):
@@ -2778,6 +2877,9 @@ async def _process_chat_query(
             temperature=0, # Highly deterministic and factual output
         )
         
+        raw_answer = completion.choices[0].message.content.strip()
+        cleaned_answer = _format_chat_answer_for_plain_text(raw_answer)
+
         log_operation(
             operation="rag_chat",
             status="success",
@@ -2786,7 +2888,7 @@ async def _process_chat_query(
         )
         return {
             "query": q,
-            "answer": completion.choices[0].message.content.strip(),
+            "answer": cleaned_answer,
             "sources_utilized": len(retrieved_notes),
             "remaining_chats": remaining,
             "daily_limit": DAILY_CHAT_LIMIT,
