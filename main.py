@@ -109,8 +109,85 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+class _GroqChatCompletionsPool:
+    def __init__(self, pool: "GroqClientPool"):
+        self._pool = pool
+
+    async def create(self, *args, **kwargs):
+        return await self._pool._execute(
+            lambda client: client.chat.completions.create(*args, **kwargs),
+            label=f"chat:{kwargs.get('model', 'unknown')}",
+        )
+
+
+class _GroqChatPool:
+    def __init__(self, pool: "GroqClientPool"):
+        self.completions = _GroqChatCompletionsPool(pool)
+
+
+class _GroqAudioTranscriptionsPool:
+    def __init__(self, pool: "GroqClientPool"):
+        self._pool = pool
+
+    async def create(self, *args, **kwargs):
+        return await self._pool._execute(
+            lambda client: client.audio.transcriptions.create(*args, **kwargs),
+            label=f"audio:{kwargs.get('model', 'unknown')}",
+        )
+
+
+class _GroqAudioPool:
+    def __init__(self, pool: "GroqClientPool"):
+        self.transcriptions = _GroqAudioTranscriptionsPool(pool)
+
+
+class GroqClientPool:
+    """Round-robin AsyncGroq client pool with automatic HTTP 429 failover across configured API keys."""
+
+    def __init__(self, api_keys: list[str]):
+        unique_keys = list(dict.fromkeys(k.strip() for k in api_keys if k and k.strip()))
+        if not unique_keys:
+            raise RuntimeError(
+                "No Groq API keys configured. Set GROQ_API_KEY (and optionally GROQ_API_KEY1, GROQ_API_KEY2)."
+            )
+        self._clients = [AsyncGroq(api_key=k) for k in unique_keys]
+        self._next_idx = 0
+        self.chat = _GroqChatPool(self)
+        self.audio = _GroqAudioPool(self)
+        print(f"Initialized GroqClientPool with {len(self._clients)} API key(s).", flush=True)
+
+    async def _execute(self, fn, label: str = "request"):
+        total = len(self._clients)
+        start_idx = self._next_idx
+        self._next_idx = (self._next_idx + 1) % total
+        last_err = None
+
+        for offset in range(total):
+            idx = (start_idx + offset) % total
+            client = self._clients[idx]
+            try:
+                return await fn(client)
+            except Exception as e:
+                if isinstance(e, RateLimitError) or getattr(e, "status_code", None) == 429:
+                    last_err = e
+                    print(
+                        f"Groq key #{idx + 1}/{total} rate-limited (429) on {label}; "
+                        f"{'trying next key.' if offset < total - 1 else 'all keys exhausted.'}",
+                        flush=True,
+                    )
+                    continue
+                raise
+
+        raise last_err
+
+
 # Initialize API Clients
-groq_client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY"))
+_groq_api_keys = [
+    os.environ.get("GROQ_API_KEY", ""),
+    os.environ.get("GROQ_API_KEY1", ""),
+    os.environ.get("GROQ_API_KEY2", ""),
+]
+groq_client = GroqClientPool(_groq_api_keys)
 genai_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
 supabase_url = os.environ.get("SUPABASE_URL")
