@@ -3432,6 +3432,1043 @@ async def clear_notification_history(current_user_id: str = Depends(get_current_
         raise HTTPException(status_code=500, detail=f"Failed to clear notification history: {str(e)}")
 
 
+# --- ADMIN AUDIT LOGS & ANALYTICS ---
+
+from collections import Counter, defaultdict
+
+_AUDIT_USER_MAP_CACHE: dict = {"ts": 0.0, "data": {}}
+_AUDIT_SUMMARY_CACHE: dict = {}
+
+_AUDIT_ACTION_GROUPS = {
+    "APP_LAUNCH": ("client", "launch"),
+    "SCREEN_SWITCH": ("client", "navigate"),
+    "CREATE_MEMORIES": ("memories", "create"),
+    "UPDATE_MEMORIES": ("memories", "update"),
+    "DELETE_MEMORIES": ("memories", "delete"),
+    "CREATE_REMINDERS": ("reminders", "create"),
+    "UPDATE_REMINDERS": ("reminders", "update"),
+    "DELETE_REMINDERS": ("reminders", "delete"),
+    "CREATE_TRANSACTIONS": ("transactions", "create"),
+    "UPDATE_TRANSACTIONS": ("transactions", "update"),
+    "DELETE_TRANSACTIONS": ("transactions", "delete"),
+    "CREATE_EXPENSE_CATEGORIES": ("categories", "create"),
+    "UPDATE_EXPENSE_CATEGORIES": ("categories", "update"),
+    "DELETE_EXPENSE_CATEGORIES": ("categories", "delete"),
+}
+
+_AUDIT_GROUP_ACTIONS = {
+    "CLIENT": ["APP_LAUNCH", "SCREEN_SWITCH"],
+    "CRUD": [
+        "CREATE_MEMORIES", "UPDATE_MEMORIES", "DELETE_MEMORIES",
+        "CREATE_REMINDERS", "UPDATE_REMINDERS", "DELETE_REMINDERS",
+        "CREATE_TRANSACTIONS", "UPDATE_TRANSACTIONS", "DELETE_TRANSACTIONS",
+        "CREATE_EXPENSE_CATEGORIES", "UPDATE_EXPENSE_CATEGORIES", "DELETE_EXPENSE_CATEGORIES",
+    ],
+    "MEMORIES": ["CREATE_MEMORIES", "UPDATE_MEMORIES", "DELETE_MEMORIES"],
+    "REMINDERS": ["CREATE_REMINDERS", "UPDATE_REMINDERS", "DELETE_REMINDERS"],
+    "TRANSACTIONS": ["CREATE_TRANSACTIONS", "UPDATE_TRANSACTIONS", "DELETE_TRANSACTIONS"],
+    "CATEGORIES": ["CREATE_EXPENSE_CATEGORIES", "UPDATE_EXPENSE_CATEGORIES", "DELETE_EXPENSE_CATEGORIES"],
+}
+
+
+def _require_admin(current_user_id: str) -> None:
+    role_res = supabase_admin.table("user_roles").select("role").eq("user_id", current_user_id).execute()
+    if not role_res.data or role_res.data[0].get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: Admin access required.")
+
+
+def _parse_tz_offset(offset_str: Optional[str]) -> timezone:
+    if not offset_str:
+        return timezone.utc
+    try:
+        s = offset_str.strip()
+        sign = -1 if s.startswith("-") else 1
+        parts = s.strip("+-").split(":")
+        hours = int(parts[0])
+        minutes = int(parts[1]) if len(parts) > 1 else 0
+        return timezone(timedelta(hours=hours * sign, minutes=minutes * sign))
+    except Exception:
+        return timezone.utc
+
+
+def _parse_iso_dt(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        s = str(raw).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _classify_audit_action(action: str) -> tuple[str, str]:
+    if action in _AUDIT_ACTION_GROUPS:
+        return _AUDIT_ACTION_GROUPS[action]
+    upper = (action or "").upper()
+    if upper.startswith("CREATE_"):
+        return ("other", "create")
+    if upper.startswith("UPDATE_"):
+        return ("other", "update")
+    if upper.startswith("DELETE_"):
+        return ("other", "delete")
+    return ("other", "event")
+
+
+def _get_admin_user_map(force_refresh: bool = False) -> dict[str, dict]:
+    now_ts = time.time()
+    if not force_refresh and (now_ts - _AUDIT_USER_MAP_CACHE["ts"]) < 60 and _AUDIT_USER_MAP_CACHE["data"]:
+        return _AUDIT_USER_MAP_CACHE["data"]
+
+    user_map: dict[str, dict] = {}
+    try:
+        resp = None
+        try:
+            resp = supabase_admin.auth.admin.list_users(page=1, per_page=1000)
+        except TypeError:
+            resp = supabase_admin.auth.admin.list_users()
+
+        users_list = getattr(resp, "users", None)
+        if users_list is None:
+            users_list = resp if isinstance(resp, list) else []
+
+        for u in users_list:
+            uid = str(getattr(u, "id", "") or "")
+            if not uid:
+                continue
+            email = getattr(u, "email", None) or ""
+            meta = getattr(u, "user_metadata", None) or {}
+            name = (
+                meta.get("name")
+                or meta.get("full_name")
+                or (email.split("@")[0] if email else uid[:8])
+            )
+            user_map[uid] = {
+                "name": str(name),
+                "email": str(email),
+            }
+    except Exception as e:
+        print(f"Warning: _get_admin_user_map failed: {e}", flush=True)
+
+    _AUDIT_USER_MAP_CACHE["ts"] = now_ts
+    _AUDIT_USER_MAP_CACHE["data"] = user_map
+    return user_map
+
+
+def _user_display_info(uid: Optional[str], user_map: dict[str, dict]) -> tuple[str, str]:
+    if not uid:
+        return ("System / Global", "DB Trigger")
+    info = user_map.get(str(uid))
+    if info:
+        return (info["name"], info["email"])
+    return (f"User {str(uid)[:8]}", str(uid))
+
+
+def _sanitize_audit_content(content) -> tuple[dict, bool]:
+    if not isinstance(content, dict):
+        return ({"value": content} if content is not None else {}, False)
+    cleaned = {}
+    had_embedding = False
+    for k, v in content.items():
+        if k == "embedding" and v is not None:
+            had_embedding = True
+            cleaned["_embedding_omitted"] = True
+            continue
+        cleaned[k] = v
+    return (cleaned, had_embedding)
+
+
+def _summarize_audit_row(action: str, content: dict) -> str:
+    if not isinstance(content, dict):
+        return action
+    if action == "SCREEN_SWITCH":
+        return f"{content.get('source', '?')} → {content.get('destination', '?')}"
+    if action == "APP_LAUNCH":
+        return f"Launched on {content.get('platform', 'unknown')}"
+    if "MEMORIES" in action:
+        src = content.get("source") or "text"
+        text = str(content.get("raw_text") or "").replace("\n", " ").strip()
+        if len(text) > 70:
+            text = text[:67] + "..."
+        star = "★ " if content.get("is_starred") else ""
+        return f"{star}[{src}] {text}" if text else f"[{src}] memory"
+    if "REMINDERS" in action:
+        task = str(content.get("task_name") or "Untitled reminder").strip()
+        if len(task) > 48:
+            task = task[:45] + "..."
+        parts = [task]
+        status = content.get("status")
+        if status:
+            parts.append(str(status))
+        if content.get("is_completed"):
+            parts.append("done")
+        if content.get("recurrence_rule"):
+            parts.append("recurring")
+        return " · ".join(parts)
+    if "TRANSACTIONS" in action:
+        ttype = str(content.get("transaction_type") or "tx").capitalize()
+        curr = content.get("currency") or "INR"
+        sym = "₹" if curr == "INR" else f"{curr} "
+        amt = content.get("amount")
+        amt_str = f"{sym}{amt}" if amt is not None else sym.strip()
+        if ttype.lower() == "split":
+            cred = content.get("creditor") or "?"
+            debt = content.get("debtor") or "?"
+            return f"Split {amt_str} · {debt} → {cred}"
+        cat = content.get("category") or ""
+        desc = str(content.get("description") or "").strip()
+        if len(desc) > 36:
+            desc = desc[:33] + "..."
+        pieces = [f"{ttype} {amt_str}"]
+        if cat:
+            pieces.append(str(cat))
+        if desc:
+            pieces.append(desc)
+        return " · ".join(pieces)
+    if "CATEGORIES" in action:
+        return f"Category: {content.get('name', '?')}"
+    if content:
+        first_keys = list(content.keys())[:3]
+        return ", ".join(f"{k}={content.get(k)}" for k in first_keys)
+    return action
+
+
+def _fetch_all_audit_rows(
+    select_cols: str,
+    since_iso: Optional[str] = None,
+    until_iso: Optional[str] = None,
+    action: Optional[str] = None,
+    actions_in: Optional[list[str]] = None,
+    user_id: Optional[str] = None,
+    min_version: Optional[int] = None,
+    max_rows: int = 20000,
+) -> list[dict]:
+    rows: list[dict] = []
+    batch_size = 1000
+    offset = 0
+    while offset < max_rows:
+        q = supabase_admin.table("audit_logs").select(select_cols)
+        if since_iso:
+            q = q.gte("timestamp", since_iso)
+        if until_iso:
+            q = q.lt("timestamp", until_iso)
+        if action:
+            q = q.eq("action_performed", action)
+        elif actions_in:
+            q = q.in_("action_performed", actions_in)
+        if user_id == "system":
+            q = q.is_("user_id", "null")
+        elif user_id:
+            q = q.eq("user_id", user_id)
+        if min_version is not None:
+            q = q.gte("version", min_version)
+        q = q.order("timestamp", desc=True).order("audit_id", desc=True).range(offset, offset + batch_size - 1)
+        res = q.execute()
+        batch = res.data or []
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < batch_size:
+            break
+        offset += batch_size
+    return rows
+
+
+def _build_audit_observations(
+    total_events: int,
+    action_counts: Counter,
+    growth_pct: Optional[float],
+    days: int,
+    null_user_events: int,
+    top_churned_records: list[dict],
+    lifecycle: dict,
+    memory_sources: Counter,
+    top_destinations: list[dict],
+    hourly_buckets: list[int],
+    weekday_buckets: list[int],
+    user_leaderboard: list[dict],
+    max_version: int,
+) -> list[dict]:
+    obs: list[dict] = []
+    if total_events == 0:
+        return obs
+
+    # 1. Reminder update noise alert
+    rem_updates = action_counts.get("UPDATE_REMINDERS", 0)
+    rem_share = (rem_updates / total_events) * 100 if total_events else 0
+    if rem_updates > 0 and rem_share >= 30:
+        detail = (
+            f"UPDATE_REMINDERS makes up {rem_share:.1f}% ({rem_updates:,} of {total_events:,}) "
+            f"of all logged events."
+        )
+        if top_churned_records:
+            top = top_churned_records[0]
+            detail += (
+                f" Top record \"{top['task_name']}\" reached v{top['max_version']}"
+                f" ({top['update_count']} updates in range)."
+            )
+        obs.append({
+            "severity": "warning",
+            "title": "High Reminder Update Volume",
+            "detail": detail,
+            "metric": f"{rem_share:.1f}%",
+        })
+    elif max_version >= 50 and top_churned_records:
+        top = top_churned_records[0]
+        obs.append({
+            "severity": "warning",
+            "title": "Repeatedly Updated Record Detected",
+            "detail": (
+                f"\"{top['task_name']}\" hit revision v{top['max_version']}. "
+                "Consider checking reminder push/cron update loops."
+            ),
+            "metric": f"v{top['max_version']}",
+        })
+
+    # 2. Period-over-period growth
+    if growth_pct is not None and days > 0:
+        direction = "up" if growth_pct >= 0 else "down"
+        obs.append({
+            "severity": "success" if growth_pct > 0 else "info",
+            "title": f"Activity {direction.capitalize()} vs Prior {days}d",
+            "detail": (
+                f"Total audit volume moved {growth_pct:+.1f}% compared with the "
+                f"previous {days}-day window."
+            ),
+            "metric": f"{growth_pct:+.1f}%",
+        })
+
+    # 3. Transaction deletion / correction ratio
+    tx_lc = lifecycle.get("transactions", {})
+    tx_c = tx_lc.get("created", 0)
+    tx_d = tx_lc.get("deleted", 0)
+    if tx_c >= 10 and (tx_d / tx_c) >= 0.2:
+        del_pct = (tx_d / tx_c) * 100
+        obs.append({
+            "severity": "warning",
+            "title": "Elevated Transaction Deletion Rate",
+            "detail": (
+                f"{tx_d} transactions deleted vs {tx_c} created ({del_pct:.1f}%). "
+                "This may reflect LLM extraction corrections or test entries."
+            ),
+            "metric": f"{del_pct:.1f}%",
+        })
+
+    # 4. Voice vs Text memory capture ratio
+    audio_m = memory_sources.get("audio", 0)
+    text_m = memory_sources.get("text", 0)
+    total_m = audio_m + text_m
+    if total_m >= 5:
+        audio_pct = (audio_m / total_m) * 100
+        obs.append({
+            "severity": "info",
+            "title": "Voice vs Text Note Split",
+            "detail": (
+                f"{text_m} text notes ({100 - audio_pct:.1f}%) and "
+                f"{audio_m} audio notes ({audio_pct:.1f}%) created."
+            ),
+            "metric": f"{audio_pct:.1f}% voice",
+        })
+
+    # 5. Least-used & top screen insight
+    if len(top_destinations) >= 2:
+        top_scr = top_destinations[0]
+        low_scr = top_destinations[-1]
+        total_sw = sum(d["count"] for d in top_destinations)
+        if total_sw > 0:
+            low_pct = (low_scr["count"] / total_sw) * 100
+            top_pct = (top_scr["count"] / total_sw) * 100
+            obs.append({
+                "severity": "info",
+                "title": "Feature Engagement Gap",
+                "detail": (
+                    f"{top_scr['screen']} leads navigation ({top_pct:.1f}% of switches), "
+                    f"while {low_scr['screen']} accounts for only {low_pct:.1f}%."
+                ),
+                "metric": f"{low_pct:.1f}% low",
+            })
+
+    # 6. Peak usage hour & busiest day
+    weekday_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    if any(hourly_buckets):
+        peak_hour = max(range(24), key=lambda h: hourly_buckets[h])
+        peak_day = max(range(7), key=lambda d: weekday_buckets[d])
+        hour_12 = datetime.strptime(str(peak_hour), "%H").strftime("%I %p").lstrip("0")
+        obs.append({
+            "severity": "success",
+            "title": "Peak Activity Window",
+            "detail": (
+                f"Activity peaks around {hour_12} ({hourly_buckets[peak_hour]:,} events) "
+                f"and on {weekday_names[peak_day]} ({weekday_buckets[peak_day]:,} events)."
+            ),
+            "metric": hour_12,
+        })
+
+    # 7. User concentration
+    non_system_users = [u for u in user_leaderboard if u["user_id"] != "system"]
+    if len(non_system_users) >= 2:
+        top_u = non_system_users[0]
+        total_user_events = sum(u["count"] for u in non_system_users)
+        if total_user_events > 0:
+            share = (top_u["count"] / total_user_events) * 100
+            if share >= 40:
+                obs.append({
+                    "severity": "info",
+                    "title": "Activity Concentration",
+                    "detail": (
+                        f"Top user ({top_u['label']}) drives {share:.1f}% of all "
+                        f"attributed events across {len(non_system_users)} active users."
+                    ),
+                    "metric": f"{share:.1f}%",
+                })
+
+    # 8. System / null user rows
+    if null_user_events > 0:
+        obs.append({
+            "severity": "info",
+            "title": "System / Global Trigger Events",
+            "detail": (
+                f"{null_user_events} audit entries have no user_id (typically global "
+                "default expense category seeds or backend triggers)."
+            ),
+            "metric": str(null_user_events),
+        })
+
+    return obs
+
+
+@app.get("/api/admin/audit/summary")
+async def get_admin_audit_summary(
+    days: int = 30,
+    user_id: Optional[str] = None,
+    refresh: bool = False,
+    x_timezone_offset: Optional[str] = Header(default=None, alias="X-Timezone-Offset"),
+    current_user_id: str = Depends(get_current_user),
+):
+    _require_admin(current_user_id)
+
+    tz_key = (x_timezone_offset or "+00:00").strip()
+    cache_key = (days, user_id or "", tz_key)
+    now_ts = time.time()
+    cached = _AUDIT_SUMMARY_CACHE.get(cache_key)
+    if not refresh and cached and (now_ts - cached["ts"]) < 20:
+        return cached["data"]
+
+    try:
+        user_tz = _parse_tz_offset(x_timezone_offset)
+        now_utc = datetime.now(timezone.utc)
+        since_utc = (now_utc - timedelta(days=days)) if days and days > 0 else None
+        since_iso = since_utc.isoformat() if since_utc else None
+
+        user_map = _get_admin_user_map(force_refresh=refresh)
+
+        # Fetch all lightweight rows for the period (no giant `content` embeddings!)
+        rows = _fetch_all_audit_rows(
+            "audit_id,user_id,action_performed,version,timestamp",
+            since_iso=since_iso,
+            user_id=user_id,
+        )
+
+        # Prior period count for delta comparison (only when a bounded window is chosen)
+        prev_period_events = None
+        growth_pct = None
+        if since_utc is not None and days > 0:
+            prev_since_iso = (since_utc - timedelta(days=days)).isoformat()
+            q_prev = (
+                supabase_admin.table("audit_logs")
+                .select("audit_id", count="exact")
+                .gte("timestamp", prev_since_iso)
+                .lt("timestamp", since_iso)
+            )
+            if user_id == "system":
+                q_prev = q_prev.is_("user_id", "null")
+            elif user_id:
+                q_prev = q_prev.eq("user_id", user_id)
+            prev_res = q_prev.limit(1).execute()
+            prev_period_events = prev_res.count if prev_res.count is not None else 0
+            if prev_period_events > 0:
+                growth_pct = round(((len(rows) - prev_period_events) / prev_period_events) * 100, 1)
+
+        total_events = len(rows)
+        action_counts: Counter = Counter()
+        hourly_buckets = [0] * 24
+        weekday_buckets = [0] * 7
+        daily_map: dict[str, dict] = {}
+        user_stats: dict[str, dict] = {}
+        versions: list[int] = []
+        timestamps: list[datetime] = []
+        null_user_events = 0
+        client_events = 0
+        crud_events = 0
+        high_version_events = 0
+
+        lifecycle_raw: dict[str, dict[str, int]] = {
+            "memories": {"created": 0, "updated": 0, "deleted": 0},
+            "reminders": {"created": 0, "updated": 0, "deleted": 0},
+            "transactions": {"created": 0, "updated": 0, "deleted": 0},
+            "categories": {"created": 0, "updated": 0, "deleted": 0},
+        }
+
+        for r in rows:
+            act = r.get("action_performed") or "UNKNOWN"
+            action_counts[act] += 1
+            group, op = _classify_audit_action(act)
+
+            if group == "client":
+                client_events += 1
+            else:
+                crud_events += 1
+
+            if group in lifecycle_raw:
+                if op == "create":
+                    lifecycle_raw[group]["created"] += 1
+                elif op == "update":
+                    lifecycle_raw[group]["updated"] += 1
+                elif op == "delete":
+                    lifecycle_raw[group]["deleted"] += 1
+
+            ver = r.get("version")
+            if isinstance(ver, (int, float)):
+                v_int = int(ver)
+                versions.append(v_int)
+                if v_int >= 10:
+                    high_version_events += 1
+
+            raw_uid = r.get("user_id")
+            if not raw_uid:
+                null_user_events += 1
+                uid_key = "system"
+            else:
+                uid_key = str(raw_uid)
+
+            dt = _parse_iso_dt(r.get("timestamp"))
+            if dt is not None:
+                timestamps.append(dt)
+                local_dt = dt.astimezone(user_tz)
+                hourly_buckets[local_dt.hour] += 1
+                weekday_buckets[local_dt.weekday()] += 1
+                day_key = local_dt.strftime("%Y-%m-%d")
+                bucket = daily_map.setdefault(
+                    day_key,
+                    {
+                        "date": day_key,
+                        "total": 0,
+                        "client": 0,
+                        "crud": 0,
+                        "launches": 0,
+                        "screen_switches": 0,
+                        "reminders_update": 0,
+                        "memories": 0,
+                        "transactions": 0,
+                    },
+                )
+                bucket["total"] += 1
+                if group == "client":
+                    bucket["client"] += 1
+                else:
+                    bucket["crud"] += 1
+                if act == "APP_LAUNCH":
+                    bucket["launches"] += 1
+                elif act == "SCREEN_SWITCH":
+                    bucket["screen_switches"] += 1
+                elif act == "UPDATE_REMINDERS":
+                    bucket["reminders_update"] += 1
+                if group == "memories":
+                    bucket["memories"] += 1
+                elif group == "transactions":
+                    bucket["transactions"] += 1
+
+            u_entry = user_stats.get(uid_key)
+            if u_entry is None:
+                label, email = _user_display_info(raw_uid, user_map)
+                u_entry = {
+                    "user_id": uid_key,
+                    "label": label,
+                    "email": email,
+                    "count": 0,
+                    "launches": 0,
+                    "switches": 0,
+                    "creates": 0,
+                    "updates": 0,
+                    "deletes": 0,
+                    "last_active": None,
+                }
+                user_stats[uid_key] = u_entry
+            u_entry["count"] += 1
+            if act == "APP_LAUNCH":
+                u_entry["launches"] += 1
+            elif act == "SCREEN_SWITCH":
+                u_entry["switches"] += 1
+            elif op == "create":
+                u_entry["creates"] += 1
+            elif op == "update":
+                u_entry["updates"] += 1
+            elif op == "delete":
+                u_entry["deletes"] += 1
+            if dt is not None and (u_entry["last_active"] is None or dt.isoformat() > u_entry["last_active"]):
+                u_entry["last_active"] = dt.isoformat()
+
+        # Build complete filter users list from known auth users + seen audit users
+        users_filter_map: dict[str, dict] = {}
+        for uid_k, u_info in user_stats.items():
+            users_filter_map[uid_k] = {
+                "user_id": uid_k,
+                "label": u_info["label"],
+                "email": u_info["email"],
+                "count": u_info["count"],
+            }
+        if user_id:
+            for uid_str, info in user_map.items():
+                if uid_str not in users_filter_map:
+                    users_filter_map[uid_str] = {
+                        "user_id": uid_str,
+                        "label": info["name"],
+                        "email": info["email"],
+                        "count": 0,
+                    }
+        users_filter = sorted(
+            users_filter_map.values(),
+            key=lambda x: (-x["count"], x["label"].lower()),
+        )
+
+        # Fill missing days in daily_series for bounded ranges (<= 90d) so line chart is smooth
+        if days and 0 < days <= 90:
+            end_local = now_utc.astimezone(user_tz).date()
+            start_local = end_local - timedelta(days=days - 1)
+            cur = start_local
+            while cur <= end_local:
+                dk = cur.strftime("%Y-%m-%d")
+                daily_map.setdefault(
+                    dk,
+                    {
+                        "date": dk,
+                        "total": 0,
+                        "client": 0,
+                        "crud": 0,
+                        "launches": 0,
+                        "screen_switches": 0,
+                        "reminders_update": 0,
+                        "memories": 0,
+                        "transactions": 0,
+                    },
+                )
+                cur += timedelta(days=1)
+
+        daily_series = [daily_map[k] for k in sorted(daily_map.keys())]
+        active_days = sum(1 for d in daily_series if d["total"] > 0)
+        span_days = days if (days and days > 0) else max(active_days, 1)
+        if not days and timestamps:
+            span_days = max((max(timestamps) - min(timestamps)).days + 1, 1)
+
+        # Selective content analytics (avoid downloading giant memory embedding vectors!)
+        screen_rows = _fetch_all_audit_rows(
+            "content",
+            since_iso=since_iso,
+            action="SCREEN_SWITCH",
+            user_id=user_id,
+            max_rows=4000,
+        )
+        dest_counts: Counter = Counter()
+        trans_counts: Counter = Counter()
+        for r in screen_rows:
+            c = r.get("content") or {}
+            if not isinstance(c, dict):
+                continue
+            dst = str(c.get("destination") or "Unknown")
+            src = str(c.get("source") or "Unknown")
+            dest_counts[dst] += 1
+            trans_counts[f"{src} → {dst}"] += 1
+
+        top_destinations = [
+            {"screen": k, "count": v} for k, v in dest_counts.most_common(10)
+        ]
+        top_transitions = [
+            {"transition": k, "count": v} for k, v in trans_counts.most_common(12)
+        ]
+
+        # Memory sources using Postgres JSONB arrow operators (NO embedding downloaded!)
+        mem_rows = _fetch_all_audit_rows(
+            "content->>source,content->>is_starred",
+            since_iso=since_iso,
+            action="CREATE_MEMORIES",
+            user_id=user_id,
+            max_rows=4000,
+        )
+        memory_sources: Counter = Counter()
+        starred_memories = 0
+        for r in mem_rows:
+            src = r.get("source") or "unknown"
+            memory_sources[str(src)] += 1
+            if str(r.get("is_starred")).lower() == "true":
+                starred_memories += 1
+
+        # Transactions breakdown via JSONB projections
+        tx_rows = _fetch_all_audit_rows(
+            "content->>transaction_type,content->>category,content->>currency,content->>amount",
+            since_iso=since_iso,
+            action="CREATE_TRANSACTIONS",
+            user_id=user_id,
+            max_rows=4000,
+        )
+        tx_types: Counter = Counter()
+        tx_categories: Counter = Counter()
+        tx_currencies: Counter = Counter()
+        tx_total_expense_amount = 0.0
+        for r in tx_rows:
+            tt = str(r.get("transaction_type") or "unknown").lower()
+            tx_types[tt] += 1
+            curr = str(r.get("currency") or "INR")
+            tx_currencies[curr] += 1
+            cat = r.get("category")
+            if cat:
+                tx_categories[str(cat)] += 1
+            if tt == "expense":
+                try:
+                    tx_total_expense_amount += float(r.get("amount") or 0)
+                except (TypeError, ValueError):
+                    pass
+
+        # App launch platforms
+        launch_rows = _fetch_all_audit_rows(
+            "content->>platform",
+            since_iso=since_iso,
+            action="APP_LAUNCH",
+            user_id=user_id,
+            max_rows=2000,
+        )
+        platforms: Counter = Counter(str(r.get("platform") or "unknown") for r in launch_rows)
+
+        # Reminder update health & churn diagnostics (lightweight JSONB projection)
+        rem_rows = _fetch_all_audit_rows(
+            "version,timestamp,content->>id,content->>task_name,content->>status,content->>is_completed,content->>recurrence_rule,content->>last_push_sent_at",
+            since_iso=since_iso,
+            action="UPDATE_REMINDERS",
+            user_id=user_id,
+            max_rows=6000,
+        )
+        rem_statuses: Counter = Counter()
+        rem_completed = 0
+        rem_open = 0
+        rem_recurring = 0
+        rem_oneoff = 0
+        rem_with_push = 0
+        churn_map: dict[str, dict] = {}
+        for r in rem_rows:
+            st = str(r.get("status") or "unknown")
+            rem_statuses[st] += 1
+            is_comp = str(r.get("is_completed")).lower() == "true"
+            if is_comp:
+                rem_completed += 1
+            else:
+                rem_open += 1
+            is_rec = bool(r.get("recurrence_rule"))
+            if is_rec:
+                rem_recurring += 1
+            else:
+                rem_oneoff += 1
+            has_push = bool(r.get("last_push_sent_at"))
+            if has_push:
+                rem_with_push += 1
+
+            rid = str(r.get("id") or "unknown")
+            ver = int(r.get("version") or 0)
+            ts = r.get("timestamp")
+            entry = churn_map.get(rid)
+            if entry is None:
+                churn_map[rid] = {
+                    "record_id": rid,
+                    "task_name": str(r.get("task_name") or "Untitled reminder"),
+                    "max_version": ver,
+                    "update_count": 1,
+                    "status": st,
+                    "is_completed": is_comp,
+                    "is_recurring": is_rec,
+                    "last_push_sent_at": r.get("last_push_sent_at"),
+                    "last_updated": ts,
+                }
+            else:
+                entry["update_count"] += 1
+                if ver > entry["max_version"]:
+                    entry["max_version"] = ver
+                    entry["status"] = st
+                    entry["is_completed"] = is_comp
+                    entry["is_recurring"] = is_rec
+                    entry["task_name"] = str(r.get("task_name") or entry["task_name"])
+                    entry["last_push_sent_at"] = r.get("last_push_sent_at")
+                if ts and (not entry["last_updated"] or ts > entry["last_updated"]):
+                    entry["last_updated"] = ts
+
+        top_churned_records = sorted(
+            churn_map.values(),
+            key=lambda x: (-x["max_version"], -x["update_count"]),
+        )[:8]
+
+        # Build action counts list
+        action_breakdown = [
+            {
+                "action": act,
+                "count": cnt,
+                "pct": round((cnt / total_events) * 100, 1) if total_events else 0.0,
+                "group": _classify_audit_action(act)[0],
+                "operation": _classify_audit_action(act)[1],
+            }
+            for act, cnt in action_counts.most_common()
+        ]
+
+        # Build lifecycle with ratios
+        lifecycle = {}
+        for entity, counts in lifecycle_raw.items():
+            c, u, d = counts["created"], counts["updated"], counts["deleted"]
+            lifecycle[entity] = {
+                "created": c,
+                "updated": u,
+                "deleted": d,
+                "update_to_create_ratio": round(u / c, 2) if c > 0 else 0.0,
+                "delete_to_create_ratio": round(d / c, 2) if c > 0 else 0.0,
+            }
+
+        # User leaderboard sorted by count
+        user_leaderboard = sorted(
+            [
+                {
+                    **u,
+                    "pct": round((u["count"] / total_events) * 100, 1) if total_events else 0.0,
+                }
+                for u in user_stats.values()
+            ],
+            key=lambda x: -x["count"],
+        )
+
+        avg_version = round(sum(versions) / len(versions), 2) if versions else 0.0
+        max_version = max(versions) if versions else 0
+
+        observations = _build_audit_observations(
+            total_events=total_events,
+            action_counts=action_counts,
+            growth_pct=growth_pct,
+            days=days,
+            null_user_events=null_user_events,
+            top_churned_records=top_churned_records,
+            lifecycle=lifecycle,
+            memory_sources=memory_sources,
+            top_destinations=top_destinations,
+            hourly_buckets=hourly_buckets,
+            weekday_buckets=weekday_buckets,
+            user_leaderboard=user_leaderboard,
+            max_version=max_version,
+        )
+
+        payload = {
+            "status": "success",
+            "filters": {
+                "days": days,
+                "user_id": user_id,
+                "timezone_offset": tz_key,
+            },
+            "kpis": {
+                "total_events": total_events,
+                "unique_users": len([u for u in user_stats.keys() if u != "system"]),
+                "active_days": active_days,
+                "events_per_day": round(total_events / span_days, 1) if span_days else 0.0,
+                "prev_period_events": prev_period_events,
+                "growth_pct": growth_pct,
+                "app_launches": action_counts.get("APP_LAUNCH", 0),
+                "screen_switches": action_counts.get("SCREEN_SWITCH", 0),
+                "client_events": client_events,
+                "crud_events": crud_events,
+                "null_user_events": null_user_events,
+                "avg_version": avg_version,
+                "max_version": max_version,
+                "high_version_events": high_version_events,
+                "date_range": {
+                    "min_ts": min(timestamps).isoformat() if timestamps else None,
+                    "max_ts": max(timestamps).isoformat() if timestamps else None,
+                },
+            },
+            "action_breakdown": action_breakdown,
+            "lifecycle": lifecycle,
+            "daily_series": daily_series,
+            "hourly_distribution": hourly_buckets,
+            "weekday_distribution": weekday_buckets,
+            "navigation": {
+                "top_destinations": top_destinations,
+                "top_transitions": top_transitions,
+            },
+            "memories_insight": {
+                "sources": [{"source": k, "count": v} for k, v in memory_sources.most_common()],
+                "starred_count": starred_memories,
+            },
+            "transactions_insight": {
+                "types": [{"type": k, "count": v} for k, v in tx_types.most_common()],
+                "top_categories": [{"category": k, "count": v} for k, v in tx_categories.most_common(10)],
+                "currencies": [{"currency": k, "count": v} for k, v in tx_currencies.most_common()],
+                "created_expense_volume": round(tx_total_expense_amount, 2),
+            },
+            "platforms": [{"platform": k, "count": v} for k, v in platforms.most_common()],
+            "reminders_health": {
+                "statuses": [{"status": k, "count": v} for k, v in rem_statuses.most_common()],
+                "completed": rem_completed,
+                "open": rem_open,
+                "recurring": rem_recurring,
+                "one_off": rem_oneoff,
+                "with_push_sent": rem_with_push,
+                "sampled_updates": len(rem_rows),
+                "top_churned_records": top_churned_records,
+            },
+            "user_leaderboard": user_leaderboard,
+            "users_filter": users_filter,
+            "observations": observations,
+        }
+
+        _AUDIT_SUMMARY_CACHE[cache_key] = {"ts": now_ts, "data": payload}
+        return payload
+    except HTTPException:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to compute audit summary: {str(e)}")
+
+
+@app.get("/api/admin/audit/logs")
+async def get_admin_audit_logs(
+    limit: int = 40,
+    offset: int = 0,
+    action: Optional[str] = None,
+    user_id: Optional[str] = None,
+    days: int = 0,
+    search: Optional[str] = None,
+    min_version: Optional[int] = None,
+    sort: str = "newest",
+    current_user_id: str = Depends(get_current_user),
+):
+    _require_admin(current_user_id)
+
+    try:
+        safe_limit = max(1, min(limit, 100))
+        safe_offset = max(0, offset)
+        now_utc = datetime.now(timezone.utc)
+        since_iso = (now_utc - timedelta(days=days)).isoformat() if days and days > 0 else None
+        user_map = _get_admin_user_map()
+
+        exact_action = None
+        actions_in = None
+        if action and action.upper() != "ALL":
+            upper_act = action.upper()
+            if upper_act in _AUDIT_GROUP_ACTIONS:
+                actions_in = _AUDIT_GROUP_ACTIONS[upper_act]
+            else:
+                exact_action = upper_act
+
+        search_term = (search or "").strip().lower()
+
+        if sort == "oldest":
+            order_col, order_desc = "timestamp", False
+        elif sort == "highest_version":
+            order_col, order_desc = "version", True
+        else:
+            order_col, order_desc = "timestamp", True
+
+        if not search_term:
+            q = supabase_admin.table("audit_logs").select(
+                "audit_id,user_id,action_performed,version,content,timestamp",
+                count="exact",
+            )
+            if since_iso:
+                q = q.gte("timestamp", since_iso)
+            if exact_action:
+                q = q.eq("action_performed", exact_action)
+            elif actions_in:
+                q = q.in_("action_performed", actions_in)
+            if user_id == "system":
+                q = q.is_("user_id", "null")
+            elif user_id:
+                q = q.eq("user_id", user_id)
+            if min_version is not None:
+                q = q.gte("version", min_version)
+            q = (
+                q.order(order_col, desc=order_desc)
+                .order("audit_id", desc=order_desc)
+                .range(safe_offset, safe_offset + safe_limit - 1)
+            )
+            res = q.execute()
+            raw_rows = res.data or []
+            total_count = res.count if res.count is not None else len(raw_rows)
+        else:
+            # In-memory filtered search across up to 2000 matching rows with embeddings stripped
+            scan_rows = _fetch_all_audit_rows(
+                "audit_id,user_id,action_performed,version,content,timestamp",
+                since_iso=since_iso,
+                action=exact_action,
+                actions_in=actions_in,
+                user_id=user_id,
+                min_version=min_version,
+                max_rows=2000,
+            )
+            if order_col == "version":
+                scan_rows.sort(
+                    key=lambda r: (int(r.get("version") or 0), r.get("timestamp") or ""),
+                    reverse=order_desc,
+                )
+            elif not order_desc:
+                scan_rows.reverse()
+
+            matched = []
+            for r in scan_rows:
+                act = str(r.get("action_performed") or "")
+                label, email = _user_display_info(r.get("user_id"), user_map)
+                cleaned, _ = _sanitize_audit_content(r.get("content"))
+                haystack = " ".join([
+                    act,
+                    label,
+                    email,
+                    str(r.get("audit_id") or ""),
+                    json.dumps(cleaned, ensure_ascii=False),
+                ]).lower()
+                if search_term in haystack:
+                    matched.append(r)
+            total_count = len(matched)
+            raw_rows = matched[safe_offset:safe_offset + safe_limit]
+
+        items = []
+        for r in raw_rows:
+            act = str(r.get("action_performed") or "UNKNOWN")
+            raw_uid = r.get("user_id")
+            label, email = _user_display_info(raw_uid, user_map)
+            cleaned_content, had_embedding = _sanitize_audit_content(r.get("content"))
+            group, op = _classify_audit_action(act)
+            items.append({
+                "audit_id": r.get("audit_id"),
+                "user_id": str(raw_uid) if raw_uid else "system",
+                "user_label": label,
+                "user_email": email,
+                "action_performed": act,
+                "group": group,
+                "operation": op,
+                "version": r.get("version") or 1,
+                "timestamp": r.get("timestamp"),
+                "summary_line": _summarize_audit_row(act, cleaned_content),
+                "had_embedding": had_embedding,
+                "content": cleaned_content,
+            })
+
+        return {
+            "status": "success",
+            "total_count": total_count,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": items,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to fetch audit logs: {str(e)}")
+
+
 if __name__ == "__main__":
     import uvicorn
     # Read assigned port from cloud environment variable, fallback to 8000 locally
