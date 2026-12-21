@@ -330,29 +330,52 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
         ]
 
     known_people_list = []
+    open_owed_to_me: dict[str, float] = {}
+    open_owed_to_me_lower: dict[str, float] = {}
     try:
         if user_id:
-            cred_res = supabase_admin.table("transactions").select("creditor").eq("user_id", user_id).execute()
-            debt_res = supabase_admin.table("transactions").select("debtor").eq("user_id", user_id).execute()
-            
+            split_res = (
+                supabase_admin.table("transactions")
+                .select("creditor, debtor, amount")
+                .eq("user_id", user_id)
+                .eq("transaction_type", "split")
+                .execute()
+            )
+
             known_people = set()
-            for row in (cred_res.data or []):
-                if row.get("creditor") and row["creditor"] != "Self":
-                    known_people.add(row["creditor"].strip())
-            for row in (debt_res.data or []):
-                if row.get("debtor") and row["debtor"] != "Self":
-                    known_people.add(row["debtor"].strip())
+            split_balances: dict[str, float] = {}
+            for row in (split_res.data or []):
+                cred = (row.get("creditor") or "").strip()
+                debt = (row.get("debtor") or "").strip()
+                try:
+                    amt = float(row.get("amount") or 0)
+                except (TypeError, ValueError):
+                    amt = 0.0
+                if cred and cred.lower() != "self":
+                    known_people.add(cred)
+                if debt and debt.lower() != "self":
+                    known_people.add(debt)
+                if cred.lower() == "self" and debt and debt.lower() != "self":
+                    split_balances[debt] = split_balances.get(debt, 0.0) + amt
+                elif debt.lower() == "self" and cred and cred.lower() != "self":
+                    split_balances[cred] = split_balances.get(cred, 0.0) - amt
+
             known_people_list = list(known_people)
+            for person, bal in split_balances.items():
+                if bal > 0.009:
+                    rounded = round(bal, 2)
+                    open_owed_to_me[person] = rounded
+                    open_owed_to_me_lower[person.lower()] = rounded
     except Exception as e:
-        print(f"Error fetching known people: {e}")
+        print(f"Error fetching known people / open split balances: {e}")
 
     system_prompt = f"""
     You are a precise financial extraction AI. Analyze the user's text and extract the financial details.
     
     You must classify each item as one or multiple of these three types:
     1. "expense": ONLY the user's personal share of consumption (e.g. what the user actually ate/used/kept). This is strictly the value consumed by the user, regardless of who paid for it.
-    2. "income": ONLY true personal income (e.g., salary, cashback, monetary gifts received). Receiving money to settle a debt is NOT income.
-    3. "split": ANY transfer of value between the user and someone else that creates or settles a debt.
+    2. "income": True personal income (e.g., salary, cashback, monetary gifts received) AND any refund, reimbursement, or security deposit return from a merchant, platform, PG, landlord, or company when they do NOT currently owe the user an open Splitwise debt. Receiving money to settle an existing open debt listed below is NOT income.
+    3. "split": Personal transfers of value between the user and someone else that create a new debt (lending/borrowing/shared bills) OR settle an EXISTING open debt listed in "People who currently owe you" below.
     
     Assume the user speaking is named "Self".
     Calculate the total amounts if quantities and unit prices are given.
@@ -370,14 +393,20 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
     If "transaction_type" is "split", add:
     - "creditor": The ONE person owed money (usually "Self" if someone owes the user, or the other person's name if the user owes them). Format as Title Case.
     - "debtor": The ONE person who owes money. Format as Title Case.
+    - "is_settlement_or_refund": boolean. Set TRUE if this split settles an existing debt, payback, repayment, reimbursement, or refund coming back to "Self"; set FALSE if it creates a new debt (e.g. lending, borrowing, or someone buying something for "Self").
     - CRITICAL SCHEMA RULE: "creditor" and "debtor" must NEVER contain multiple names (e.g., "sara and priya" is strictly invalid). You must create separate split objects for each person.
     
+    OPEN SPLIT BALANCES (people who currently owe you money): {open_owed_to_me}
+    - If someone returns/pays back money or refunds a deposit, ONLY classify it as "split" (creditor: X, debtor: "Self", is_settlement_or_refund: true) if X currently owes you money in the OPEN SPLIT BALANCES above.
+    - If X is NOT in OPEN SPLIT BALANCES (for example, a PG, landlord, merchant, or company returning a security deposit or cancelled-order refund that was never logged as a split), classify it as "income" with the most relevant category from the list above (e.g., "Housing & Rent" for a PG deposit refund, "Dining, Delivery & Snacks" for a food-order refund).
+    - EXCEPTION: Genuine new borrowing ("I borrowed 1000 from Dad") or someone paying on your behalf ("Alice bought a book for me") MUST still be "split" with "is_settlement_or_refund": false, even if they are not in OPEN SPLIT BALANCES.
+
     ENTITY RESOLUTION (NAME CORRECTION):
     Here is a list of people the user has transacted with before: {known_people_list}
     - If the text mentions a name that is phonetically similar to a name on this list (e.g., "sara" -> "sarah"), map it to the exact spelling in the list.
     - EXCEPTION: If the user explicitly provides a last name or qualifier to distinguish someone (e.g., "priya Sharma" when only "priya" is known), treat them as a NEW distinct person and output their full name. Do not over-correct if they are clearly specifying a different person.
     
-    EXAMPLES OF ALL 17 POSSIBLE SCENARIOS (FOLLOW THIS EXACT MAPPING LOGIC):
+    EXAMPLES OF ALL 18 POSSIBLE SCENARIOS (FOLLOW THIS EXACT MAPPING LOGIC):
     
     1. User pays for their own consumption
     Input: "I spent 100 on coffee"
@@ -452,16 +481,16 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
       {{"transaction_type": "income", "amount": 50000, "currency": "INR", "description": "Salary", "category": "Income"}}
     ]}}
 
-    12. Receiving payback / Debt settlement (Not income)
+    12. Receiving payback / Debt settlement (Not income — ONLY when sender is in OPEN SPLIT BALANCES)
     Input: "Sarah paid me 200"
     Output: {{"transactions": [
-      {{"transaction_type": "split", "creditor": "Sarah", "debtor": "Self", "amount": 200, "currency": "INR", "description": "Payback from Sarah"}}
+      {{"transaction_type": "split", "creditor": "Sarah", "debtor": "Self", "amount": 200, "currency": "INR", "description": "Payback from Sarah", "is_settlement_or_refund": true}}
     ]}}
 
     13. Receiving money / Borrowing (Creates a debt)
     Input: "I borrowed 1000 from Dad"
     Output: {{"transactions": [
-      {{"transaction_type": "split", "creditor": "Dad", "debtor": "Self", "amount": 1000, "currency": "INR", "description": "Received money from Dad"}}
+      {{"transaction_type": "split", "creditor": "Dad", "debtor": "Self", "amount": 1000, "currency": "INR", "description": "Received money from Dad", "is_settlement_or_refund": false}}
     ]}}
 
     14. Settlement from multiple people
@@ -489,7 +518,17 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
       {{"transaction_type": "split", "creditor": "Self", "debtor": "Bob", "amount": 66.67, "currency": "INR", "description": "Bob's share to me"}}
     ]}}
     
-    NOTE: These 17 examples cover the core foundations of accounting. If a user provides a complex or hidden edge case that does not perfectly match one of these, you must logically interpolate these rules to generate the correct transaction math from the perspective of "Self".
+    18. Refunds, Reimbursements & Security Deposit Returns (NOT a split when no open debt exists)
+    Input: "Received security deposit refund from Truliv Chennai of 19498.5rs"
+    Output: {{"transactions": [
+      {{"transaction_type": "income", "amount": 19498.5, "currency": "INR", "description": "Security deposit refund from Truliv Chennai", "category": "Housing & Rent"}}
+    ]}}
+    Input: "Got 450 refund from Swiggy for cancelled order"
+    Output: {{"transactions": [
+      {{"transaction_type": "income", "amount": 450, "currency": "INR", "description": "Swiggy cancelled order refund", "category": "Dining, Delivery & Snacks"}}
+    ]}}
+    
+    NOTE: These 18 examples cover the core foundations of accounting. If a user provides a complex or hidden edge case that does not perfectly match one of these, you must logically interpolate these rules to generate the correct transaction math from the perspective of "Self".
 
     If no transactions are found or it's a third-party ignore, return {{"transactions": []}}.
     
@@ -514,20 +553,48 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
         raw_transactions = data.get("transactions", [])
         
         valid_transactions = []
+        fallback_cat = "Unspecified & Miscellaneous" if "Unspecified & Miscellaneous" in categories else (categories[-1] if categories else "Others")
         for t in raw_transactions:
-            ttype = t.get("transaction_type", "split")
+            is_settlement_or_refund = bool(t.pop("is_settlement_or_refund", False))
+            ttype = (t.get("transaction_type") or "split").lower()
+            t["transaction_type"] = ttype
+
             if ttype == "split":
-                if t.get("creditor", "").lower() == t.get("debtor", "").lower():
+                creditor = (t.get("creditor") or "").strip()
+                debtor = (t.get("debtor") or "").strip()
+                if creditor.lower() == debtor.lower():
                     continue # invalid split
-                t["category"] = None
-            else:
+
+                # Deterministic guard: settlements/refunds coming back to Self MUST NOT create a fake debt
+                # if the sender does not currently owe Self any open split balance.
+                if (
+                    debtor.lower() == "self"
+                    and is_settlement_or_refund
+                    and open_owed_to_me_lower.get(creditor.lower(), 0.0) <= 0.009
+                ):
+                    print(
+                        f"Converting unmatched settlement/refund split from '{creditor}' "
+                        f"({t.get('amount')} {t.get('currency')}) to income."
+                    )
+                    ttype = "income"
+                    t["transaction_type"] = "income"
+                    t["creditor"] = None
+                    t["debtor"] = None
+                    if not t.get("category"):
+                        t["category"] = fallback_cat
+                else:
+                    t["category"] = None
+
+            if ttype != "split":
                 # Both 'expense' and 'income' don't use creditor/debtor
                 t["creditor"] = None
                 t["debtor"] = None
                 
                 # Check and fix category fuzzy match to prevent LLM hallucinations
                 cat = t.get("category", "")
-                if cat and cat not in categories:
+                if not cat:
+                    t["category"] = fallback_cat
+                elif cat not in categories:
                     matched = False
                     for c in categories:
                         if c.lower() in cat.lower() or cat.lower() in c.lower():
@@ -535,8 +602,7 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
                             matched = True
                             break
                     if not matched:
-                        fallback = "Unspecified & Miscellaneous" if "Unspecified & Miscellaneous" in categories else (categories[-1] if categories else "Others")
-                        t["category"] = fallback
+                        t["category"] = fallback_cat
             
             if memory_id:
                 t["memory_id"] = memory_id

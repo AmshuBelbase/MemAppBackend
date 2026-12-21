@@ -17,7 +17,7 @@ Your backend must be running first to receive API requests from the app.
 1. Open a terminal (PowerShell or Command Prompt).
 2. Navigate to the backend folder:
    ```bash
-   cd C:\MemApp\Backend\memory_backend
+   cd C:\MemApp\memory_backend
    ```
 3. Activate your virtual environment:
    ```bash
