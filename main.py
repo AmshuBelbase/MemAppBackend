@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from standardwebhooks.webhooks import Webhook
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from groq import AsyncGroq
+from groq import AsyncGroq, RateLimitError
 from dotenv import load_dotenv
 from supabase import create_client, Client 
 from google import genai
@@ -154,6 +154,27 @@ try:
 except Exception as e:
     print(f"Warning: Failed to initialize Firebase Admin SDK: {e}")
 
+async def transcribe_audio_with_fallback(filename: str, audio_bytes: bytes) -> str:
+    """Transcribe audio with whisper-large-v3, falling back to whisper-large-v3-turbo on HTTP 429."""
+    try:
+        return await groq_client.audio.transcriptions.create(
+            file=(filename, audio_bytes),
+            model="whisper-large-v3",
+            response_format="text",
+            language="en",
+        )
+    except Exception as e:
+        if isinstance(e, RateLimitError) or getattr(e, "status_code", None) == 429:
+            print("whisper-large-v3 rate limited (429); falling back to whisper-large-v3-turbo")
+            return await groq_client.audio.transcriptions.create(
+                file=(filename, audio_bytes),
+                model="whisper-large-v3-turbo",
+                response_format="text",
+                language="en",
+            )
+        raise
+
+
 async def extract_reminders(text: str, memory_id: str, timezone_offset: str = "+00:00", user_id: str = None):
     # Give the LLM the current date/time context using the user's timezone offset
     # Timezone offset format expected: "+05:45", "-08:00", etc.
@@ -192,7 +213,7 @@ async def extract_reminders(text: str, memory_id: str, timezone_offset: str = "+
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"<user_input>\n{text}\n</user_input>"}
             ],
-            model="openai/gpt-oss-120b",
+            model="qwen/qwen3.8-27b",
             temperature=0, 
             response_format={"type": "json_object"}
         )
@@ -554,7 +575,7 @@ async def recategorize_transactions_for_month(user_id: str):
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(transactions_to_evaluate)}
             ],
-            model="openai/gpt-oss-120b",
+            model="qwen/qwen3.8-27b",
             temperature=0,
             response_format={"type": "json_object"}
         )
@@ -809,12 +830,7 @@ async def transcribe_audio_only(
     try:
         # Transcribe via Groq Whisper
         audio_bytes = await file.read()
-        transcription = await groq_client.audio.transcriptions.create(
-            file=(file.filename, audio_bytes),
-            model="whisper-large-v3",
-            response_format="text",
-            language="en"
-        )
+        transcription = await transcribe_audio_with_fallback(file.filename, audio_bytes)
         
         raw_text = transcription.strip()
         if not raw_text:
@@ -828,6 +844,9 @@ async def transcribe_audio_only(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+DAILY_CHAT_LIMIT = 5
+MAX_CHAT_HISTORY_TOTAL_CHARS = 10000
+
 @app.get("/api/chat/status")
 async def get_chat_status(current_user_id: str = Depends(get_current_user)):
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -840,8 +859,8 @@ async def get_chat_status(current_user_id: str = Depends(get_current_user)):
     except Exception as e:
         print(f"Error reading chat status from Supabase: {e}")
         
-    remaining = max(0, 15 - current_count)
-    return {"status": "success", "remaining_chats": remaining}
+    remaining = max(0, DAILY_CHAT_LIMIT - current_count)
+    return {"status": "success", "remaining_chats": remaining, "daily_limit": DAILY_CHAT_LIMIT}
 
 # This endpoint handles the entire pipeline: audio transcription, embedding generation, and database storage.
 @app.post("/api/memory")
@@ -858,12 +877,7 @@ async def transcribe_and_store_audio(
     try:
         # 1. Transcribe via Groq Whisper
         audio_bytes = await file.read()
-        transcription = await groq_client.audio.transcriptions.create(
-            file=(file.filename, audio_bytes),
-            model="whisper-large-v3",
-            response_format="text",
-            language="en"
-        )
+        transcription = await transcribe_audio_with_fallback(file.filename, audio_bytes)
         
         raw_text = transcription.strip()
         if not raw_text:
@@ -1549,7 +1563,7 @@ async def check_balance(q: str, current_user_id: str = Depends(get_current_user)
                 {"role": "system", "content": extraction_prompt},
                 {"role": "user", "content": q}
             ],
-            model="openai/gpt-oss-120b",
+            model="qwen/qwen3.8-27b",
             temperature=0,
         )
         
@@ -1604,14 +1618,471 @@ from collections import defaultdict
 # In-memory rate limiting for chat: { user_id: { "YYYY-MM-DD": count } }
 chat_usage_tracker = defaultdict(lambda: defaultdict(int))
 
-@app.get("/api/chat")
-async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_user_id: str = Depends(get_current_user)):
+class ChatHistoryMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    q: str
+    timezone_offset: str = "+00:00"
+    history: list[ChatHistoryMessage] = []
+
+
+def _sanitize_chat_history(history: list[ChatHistoryMessage]) -> list[dict[str, str]]:
+    """Keep complete messages from newest to oldest until the 10k total char budget is reached."""
+    valid: list[dict[str, str]] = []
+    for msg in history:
+        role = (msg.role or "").strip().lower()
+        if role == "ai":
+            role = "assistant"
+        if role not in ("user", "assistant"):
+            continue
+        content = (msg.content or "").strip()
+        if not content:
+            continue
+        valid.append({"role": role, "content": content})
+
+    selected: list[dict[str, str]] = []
+    total_chars = 0
+    for msg in reversed(valid):
+        msg_len = len(msg["content"])
+        if total_chars + msg_len > MAX_CHAT_HISTORY_TOTAL_CHARS:
+            break
+        selected.append(msg)
+        total_chars += msg_len
+
+    selected.reverse()
+    return selected
+
+
+def _build_retrieval_query(q: str, history: list[dict[str, str]]) -> str:
+    """Combine recent user turns with the current question so follow-ups retrieve relevant memories."""
+    recent_user_msgs = [m["content"] for m in history if m["role"] == "user"][-2:]
+    if not recent_user_msgs:
+        return q.strip()
+    combined = " | ".join(recent_user_msgs + [q.strip()])
+    return combined[:600]
+
+
+_ALLOWED_CHAT_DOMAINS = {"personal_finance", "splits", "reminders", "notes"}
+_ALLOWED_CHAT_TIMEFRAMES = {"7d", "this_month", "last_month", "this_and_last_month", "all"}
+
+
+async def _route_chat_query(q: str, history_messages: list[dict[str, str]]) -> dict:
+    """Use qwen/qwen3.8-27b to classify intent, needed domains, timeframe, and follow-up status (no hardcoded keywords)."""
+    default_route = {
+        "domains": set(_ALLOWED_CHAT_DOMAINS),
+        "needs_itemized": False,
+        "timeframe": "this_and_last_month",
+        "is_followup": bool(history_messages),
+        "standalone_query": _build_retrieval_query(q, history_messages),
+    }
+
+    recent_preview_lines: list[str] = []
+    for msg in history_messages[-4:]:
+        role_label = "User" if msg["role"] == "user" else "Assistant"
+        snippet = msg["content"].replace("\n", " ")[:300]
+        recent_preview_lines.append(f"{role_label}: {snippet}")
+    recent_preview = "\n".join(recent_preview_lines) if recent_preview_lines else "(none)"
+
+    router_prompt = (
+        "You are an intent router for a personal assistant app with 4 data domains:\n"
+        '- "personal_finance": personal expenses, income, budgets, spending habits, savings, category totals, financial coaching.\n'
+        '- "splits": shared bills, debts, credits, who owes whom, repayments/settlements with other people.\n'
+        '- "reminders": tasks, to-dos, deadlines, schedules, alarms, recurring routines.\n'
+        '- "notes": general memories, ideas, recommendations, conversations, facts not strictly covered above.\n\n'
+        "Return ONLY a valid JSON object with these exact keys:\n"
+        '- "domains": non-empty array containing ONLY the domains actually needed to answer the latest question.\n'
+        '  * If the question is solely about reminders/tasks -> ["reminders"]\n'
+        '  * If solely about who owes whom / splits -> ["splits"]\n'
+        '  * If solely about personal spending/income/budget/habits -> ["personal_finance"]\n'
+        '  * If general notes/memories -> ["notes"]\n'
+        '  * If ambiguous or holistic (e.g. "how am I doing this month?") -> include all plausibly relevant domains.\n'
+        '- "needs_itemized": boolean. true ONLY if answering requires inspecting individual transaction rows '
+        "(e.g., analyzing spending habits, spotting unnecessary/wasteful purchases, finding specific items/frequencies, "
+        "or giving an item-by-item split breakdown). Set FALSE for simple totals OR meta follow-ups that only reorganize, "
+        "summarize, or plan based on an analysis already given in the previous Assistant turn.\n"
+        '- "timeframe": one of "7d", "this_month", "last_month", "this_and_last_month", "all".\n'
+        '- "is_followup": boolean. true if the latest question continues/references the recent conversation; '
+        "false if there is no prior history or the user switched to an unrelated topic.\n"
+        '- "standalone_query": concise self-contained rewrite of the latest question resolving pronouns/references '
+        "from the recent conversation (for semantic search).\n"
+    )
+
+    try:
+        completion = await groq_client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": router_prompt},
+                {
+                    "role": "user",
+                    "content": f"Recent conversation:\n{recent_preview}\n\nLatest question:\n{q}",
+                },
+            ],
+            model="qwen/qwen3.8-27b",
+            temperature=0,
+            response_format={"type": "json_object"},
+        )
+        raw = completion.choices[0].message.content.strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return default_route
+
+        raw_domains = parsed.get("domains")
+        domains = (
+            {str(d).strip().lower() for d in raw_domains if str(d).strip().lower() in _ALLOWED_CHAT_DOMAINS}
+            if isinstance(raw_domains, list)
+            else set()
+        )
+        if not domains:
+            domains = set(_ALLOWED_CHAT_DOMAINS)
+
+        timeframe = str(parsed.get("timeframe") or "this_and_last_month").strip().lower()
+        if timeframe not in _ALLOWED_CHAT_TIMEFRAMES:
+            timeframe = "this_and_last_month"
+
+        standalone = str(parsed.get("standalone_query") or "").strip() or q.strip()
+
+        return {
+            "domains": domains,
+            "needs_itemized": bool(parsed.get("needs_itemized", False)),
+            "timeframe": timeframe,
+            "is_followup": bool(parsed.get("is_followup", bool(history_messages))) if history_messages else False,
+            "standalone_query": standalone[:600],
+        }
+    except Exception as e:
+        print(f"Chat intent router failed on qwen/qwen3.8-27b (using safe default route): {e}")
+        return default_route
+
+
+def _build_structured_chat_summary(
+    user_id: str,
+    user_tz: timezone,
+    domains: set[str],
+    needs_itemized: bool = False,
+    timeframe: str = "this_and_last_month",
+    max_itemized_chars: int = 6000,
+    max_split_itemized_chars: int = 3000,
+) -> str:
+    """Build strictly domain-isolated exact summaries (and optional compact itemized ledgers) from ALL DB rows."""
+    include_personal = "personal_finance" in domains
+    include_splits = "splits" in domains
+    include_reminders = "reminders" in domains
+
+    if not (include_personal or include_splits or include_reminders):
+        return ""
+
+    lines: list[str] = []
+    now_local = datetime.now(user_tz)
+    this_month = (now_local.year, now_local.month)
+    last_month_year = now_local.year - 1 if now_local.month == 1 else now_local.year
+    last_month_num = 12 if now_local.month == 1 else now_local.month - 1
+    last_month = (last_month_year, last_month_num)
+    seven_days_ago = now_local - timedelta(days=7)
+
+    if include_personal or include_splits:
+        try:
+            tx_res = (
+                supabase_admin.table("transactions")
+                .select("transaction_type, amount, currency, description, category, creditor, debtor, created_at")
+                .eq("user_id", user_id)
+                .execute()
+            )
+            tx_rows = tx_res.data or []
+        except Exception as e:
+            print(f"Failed to build transaction summary for chat: {e}")
+            tx_rows = []
+
+        if tx_rows:
+            month_expense: dict[tuple[int, int], float] = defaultdict(float)
+            month_income: dict[tuple[int, int], float] = defaultdict(float)
+            month_tx_count: dict[tuple[int, int], int] = defaultdict(int)
+            this_month_cat_exp: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
+            last_month_cat_exp: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
+            this_month_expenses: list[tuple[float, str, str, str]] = []
+            last_month_expenses: list[tuple[float, str, str, str]] = []
+            itemized_personal: list[tuple[datetime, str, str, float, str, str]] = []
+            itemized_splits: list[tuple[datetime, str, float, str, str, str]] = []
+            recent_7d_exp = 0.0
+            recent_7d_inc = 0.0
+            recent_7d_count = 0
+            split_balances: dict[str, float] = defaultdict(float)
+            default_currency = "INR"
+
+            def _in_itemized_timeframe(dt_l: datetime, ym_val: tuple[int, int]) -> bool:
+                if timeframe == "7d":
+                    return dt_l >= seven_days_ago
+                if timeframe == "this_month":
+                    return ym_val == this_month
+                if timeframe == "last_month":
+                    return ym_val == last_month
+                if timeframe == "all":
+                    return True
+                return ym_val >= last_month
+
+            for t in tx_rows:
+                ttype = (t.get("transaction_type") or "").lower()
+                try:
+                    amount = float(t.get("amount") or 0)
+                except (TypeError, ValueError):
+                    continue
+                currency = (t.get("currency") or default_currency).strip() or default_currency
+                default_currency = currency
+                desc = (t.get("description") or "").strip()
+                cat = (t.get("category") or "Unspecified & Miscellaneous").strip()
+
+                dt_local = None
+                raw_dt = t.get("created_at")
+                if raw_dt:
+                    try:
+                        dt_parsed = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+                        if dt_parsed.tzinfo is None:
+                            dt_parsed = dt_parsed.replace(tzinfo=timezone.utc)
+                        dt_local = dt_parsed.astimezone(user_tz)
+                    except Exception:
+                        dt_local = None
+
+                if ttype == "split":
+                    if not include_splits:
+                        continue
+                    creditor = (t.get("creditor") or "").strip()
+                    debtor = (t.get("debtor") or "").strip()
+                    if creditor.lower() == "self" and debtor and debtor.lower() != "self":
+                        split_balances[debtor] += amount
+                    elif debtor.lower() == "self" and creditor and creditor.lower() != "self":
+                        split_balances[creditor] -= amount
+                    if needs_itemized:
+                        sort_dt = dt_local or datetime(1970, 1, 1, tzinfo=user_tz)
+                        date_str = dt_local.strftime("%m-%d") if dt_local else "??-??"
+                        itemized_splits.append((sort_dt, date_str, amount, debtor, creditor, desc))
+                    continue
+
+                if not include_personal or dt_local is None:
+                    continue
+
+                ym = (dt_local.year, dt_local.month)
+                month_tx_count[ym] += 1
+
+                if ttype == "expense":
+                    month_expense[ym] += amount
+                    if needs_itemized and _in_itemized_timeframe(dt_local, ym):
+                        itemized_personal.append(
+                            (dt_local, dt_local.strftime("%m-%d"), "E", amount, cat, desc)
+                        )
+                    if ym == this_month:
+                        this_month_cat_exp[cat][0] += amount
+                        this_month_cat_exp[cat][1] += 1
+                        this_month_expenses.append(
+                            (amount, dt_local.strftime("%Y-%m-%d"), desc, cat)
+                        )
+                    elif ym == last_month:
+                        last_month_cat_exp[cat][0] += amount
+                        last_month_cat_exp[cat][1] += 1
+                        last_month_expenses.append(
+                            (amount, dt_local.strftime("%Y-%m-%d"), desc, cat)
+                        )
+                    if dt_local >= seven_days_ago:
+                        recent_7d_exp += amount
+                        recent_7d_count += 1
+                elif ttype == "income":
+                    month_income[ym] += amount
+                    if needs_itemized and _in_itemized_timeframe(dt_local, ym):
+                        itemized_personal.append(
+                            (dt_local, dt_local.strftime("%m-%d"), "I", amount, cat, desc)
+                        )
+                    if dt_local >= seven_days_ago:
+                        recent_7d_inc += amount
+                        recent_7d_count += 1
+
+            # --- PERSONAL FINANCE SECTION ---
+            if include_personal:
+                show_7d = timeframe == "7d"
+                show_this = timeframe in ("this_month", "this_and_last_month", "all")
+                show_last = timeframe in ("last_month", "this_and_last_month", "all")
+                show_older = timeframe == "all"
+
+                if show_7d:
+                    lines.append(
+                        f"Last 7 Days EXACT Totals [{default_currency}]: "
+                        f"Expense={recent_7d_exp:.2f}, Income={recent_7d_inc:.2f}, Transactions={recent_7d_count}"
+                    )
+
+                if show_this:
+                    tm_label = f"{this_month[0]}-{this_month[1]:02d}"
+                    tm_exp = month_expense.get(this_month, 0.0)
+                    tm_inc = month_income.get(this_month, 0.0)
+                    lines.append(
+                        f"This Month ({tm_label}) EXACT Totals [{default_currency}]: "
+                        f"Expense={tm_exp:.2f}, Income={tm_inc:.2f}, Net={tm_inc - tm_exp:.2f}, "
+                        f"Transactions={month_tx_count.get(this_month, 0)}"
+                    )
+                    if this_month_cat_exp:
+                        cat_parts = [
+                            f"{cat}: {vals[0]:.2f} ({int(vals[1])})"
+                            for cat, vals in sorted(
+                                this_month_cat_exp.items(), key=lambda kv: kv[1][0], reverse=True
+                            )
+                        ]
+                        lines.append("  Categories (this month): " + "; ".join(cat_parts))
+                    if this_month_expenses and not needs_itemized:
+                        this_month_expenses.sort(key=lambda x: x[0], reverse=True)
+                        top_parts = [
+                            f"{amt:.2f} {desc} [{cat}] ({d})"
+                            for amt, d, desc, cat in this_month_expenses[:5]
+                        ]
+                        lines.append("  Top 5 expenses (this month): " + "; ".join(top_parts))
+
+                if show_last and month_tx_count.get(last_month, 0) > 0:
+                    lm_label = f"{last_month[0]}-{last_month[1]:02d}"
+                    lm_exp = month_expense.get(last_month, 0.0)
+                    lm_inc = month_income.get(last_month, 0.0)
+                    lines.append(
+                        f"Last Month ({lm_label}) EXACT Totals [{default_currency}]: "
+                        f"Expense={lm_exp:.2f}, Income={lm_inc:.2f}, Net={lm_inc - lm_exp:.2f}, "
+                        f"Transactions={month_tx_count.get(last_month, 0)}"
+                    )
+                    if last_month_cat_exp:
+                        cat_parts = [
+                            f"{cat}: {vals[0]:.2f} ({int(vals[1])})"
+                            for cat, vals in sorted(
+                                last_month_cat_exp.items(), key=lambda kv: kv[1][0], reverse=True
+                            )
+                        ]
+                        lines.append("  Categories (last month): " + "; ".join(cat_parts))
+                    if last_month_expenses and not needs_itemized and timeframe == "last_month":
+                        last_month_expenses.sort(key=lambda x: x[0], reverse=True)
+                        top_parts = [
+                            f"{amt:.2f} {desc} [{cat}] ({d})"
+                            for amt, d, desc, cat in last_month_expenses[:5]
+                        ]
+                        lines.append("  Top 5 expenses (last month): " + "; ".join(top_parts))
+
+                if show_older:
+                    older_months = sorted(
+                        [ym for ym in month_tx_count.keys() if ym < last_month], reverse=True
+                    )[:6]
+                    if older_months:
+                        older_parts = [
+                            f"{y}-{m:02d}: Exp {month_expense.get((y, m), 0.0):.2f} / Inc {month_income.get((y, m), 0.0):.2f}"
+                            for y, m in older_months
+                        ]
+                        lines.append("Earlier Months: " + "; ".join(older_parts))
+
+                if needs_itemized and itemized_personal:
+                    itemized_personal.sort(key=lambda x: x[0], reverse=True)
+                    ledger_lines: list[str] = []
+                    used_chars = 0
+                    for _, md, kind, amt, cat, desc in itemized_personal:
+                        clean_desc = desc.replace("\n", " ").replace("|", "/")[:60]
+                        clean_cat = cat.replace("|", "/")[:28]
+                        amt_str = f"{amt:.0f}" if amt.is_integer() else f"{amt:.2f}"
+                        entry = f"{md}|{kind}|{amt_str}|{clean_cat}|{clean_desc}"
+                        if used_chars + len(entry) + 1 > max_itemized_chars:
+                            break
+                        ledger_lines.append(entry)
+                        used_chars += len(entry) + 1
+
+                    lines.append(
+                        f"Itemized Personal Transactions ({timeframe}, newest first, "
+                        f"{len(ledger_lines)}/{len(itemized_personal)} shown; format MM-DD|E=Exp/I=Inc|amount|category|desc):"
+                    )
+                    lines.extend(ledger_lines)
+                elif not any(
+                    [show_7d, show_this, show_last, show_older]
+                ):
+                    lines.append("Personal Finance: No transactions recorded.")
+
+            # --- SPLITS SECTION ---
+            if include_splits:
+                nonzero_splits = [
+                    (person, bal) for person, bal in split_balances.items() if abs(bal) > 0.009
+                ]
+                if nonzero_splits:
+                    nonzero_splits.sort(key=lambda x: abs(x[1]), reverse=True)
+                    split_parts = [
+                        f"{p} owes you {bal:.2f}" if bal > 0 else f"You owe {p} {abs(bal):.2f}"
+                        for p, bal in nonzero_splits
+                    ]
+                    lines.append(f"All-Time Split Balances [{default_currency}]: " + "; ".join(split_parts))
+                else:
+                    lines.append("All-Time Split Balances: All settled up (no open balances).")
+
+                if needs_itemized and itemized_splits:
+                    itemized_splits.sort(key=lambda x: x[0], reverse=True)
+                    split_lines: list[str] = []
+                    used_split_chars = 0
+                    for _, md, amt, debtor, creditor, desc in itemized_splits:
+                        clean_desc = desc.replace("\n", " ").replace("|", "/")[:50]
+                        amt_str = f"{amt:.0f}" if amt.is_integer() else f"{amt:.2f}"
+                        entry = f"{md}|{amt_str}|{debtor}->{creditor}|{clean_desc}"
+                        if used_split_chars + len(entry) + 1 > max_split_itemized_chars:
+                            break
+                        split_lines.append(entry)
+                        used_split_chars += len(entry) + 1
+                    lines.append(
+                        f"Itemized Split History (newest first, {len(split_lines)}/{len(itemized_splits)} shown; "
+                        "format MM-DD|amount|debtor->creditor|desc):"
+                    )
+                    lines.extend(split_lines)
+        else:
+            if include_personal:
+                lines.append("Personal Finance: None recorded.")
+            if include_splits:
+                lines.append("All-Time Split Balances: None recorded.")
+
+    # --- REMINDERS SECTION ---
+    if include_reminders:
+        try:
+            rem_res = (
+                supabase_admin.table("reminders")
+                .select("task_name, due_datetime, recurrence_rule")
+                .eq("user_id", user_id)
+                .eq("is_completed", False)
+                .order("due_datetime", desc=False)
+                .limit(25)
+                .execute()
+            )
+            rem_rows = rem_res.data or []
+        except Exception as e:
+            print(f"Failed to build reminders summary for chat: {e}")
+            rem_rows = []
+
+        if rem_rows:
+            lines.append(f"Pending Reminders ({len(rem_rows)} shown, soonest first):")
+            for r in rem_rows:
+                due_raw = str(r.get("due_datetime") or "")
+                if "2099" in due_raw or not due_raw:
+                    due_str = "No deadline"
+                else:
+                    try:
+                        dt_parsed = datetime.fromisoformat(due_raw.replace("Z", "+00:00"))
+                        if dt_parsed.tzinfo is None:
+                            dt_parsed = dt_parsed.replace(tzinfo=timezone.utc)
+                        due_str = dt_parsed.astimezone(user_tz).strftime("%Y-%m-%d %H:%M")
+                    except Exception:
+                        due_str = due_raw
+                rec_tag = " (Recurring)" if r.get("recurrence_rule") else ""
+                lines.append(f"  - {r.get('task_name', '')} | Due: {due_str}{rec_tag}")
+        else:
+            lines.append("Pending Reminders: None.")
+
+    return "\n".join(lines)
+
+
+async def _process_chat_query(
+    q: str,
+    timezone_offset: str,
+    current_user_id: str,
+    raw_history: list[ChatHistoryMessage] | None = None,
+):
+    q = (q or "").strip()
     if not q:
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
 
-    # Rate limiting logic (15 chats per day per user)
+    # Rate limiting logic (DAILY_CHAT_LIMIT chats per day per user)
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     current_count = 0
+    metadata = {}
     try:
         user_resp = supabase_admin.auth.admin.get_user_by_id(current_user_id)
         metadata = user_resp.user.user_metadata or {}
@@ -1620,19 +2091,22 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
     except Exception as e:
         print(f"Error reading chat status for user {current_user_id}: {e}")
 
-    if current_count >= 15:
-        return {"answer": "You have reached your daily limit of 15 chats per day. Please try again tomorrow!", "remaining_chats": 0}
+    if current_count >= DAILY_CHAT_LIMIT:
+        return {
+            "answer": f"You have reached your daily limit of {DAILY_CHAT_LIMIT} chats per day. Please try again tomorrow!",
+            "remaining_chats": 0,
+        }
     
     current_count += 1
     try:
         supabase_admin.auth.admin.update_user_by_id(
             current_user_id,
-            attributes={"user_metadata": {"chat_date": today_str, "chat_count": current_count}}
+            attributes={"user_metadata": {**metadata, "chat_date": today_str, "chat_count": current_count}}
         )
     except Exception as e:
         print(f"Error updating chat count for user {current_user_id}: {e}")
         
-    remaining = max(0, 15 - current_count)
+    remaining = max(0, DAILY_CHAT_LIMIT - current_count)
 
     try:
         # Parse the offset (e.g., "+05:30" or "-04:00")
@@ -1647,23 +2121,46 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
             pass
         user_tz = timezone(timedelta(hours=offset_hours, minutes=offset_minutes))
 
-        # 1. Convert the natural language question into a vector using the new GenAI SDK
-        query_vector = generate_embedding(q.strip(), task_type="RETRIEVAL_QUERY")
+        history_messages = _sanitize_chat_history(raw_history or [])
 
-        # 2. Search Supabase for the top 100 most relevant memories
+        # 0. Route query via qwen/qwen3.8-27b (zero hardcoded keywords, zero 120b cost)
+        route = await _route_chat_query(q, history_messages)
+        domains: set[str] = route["domains"]
+        needs_itemized: bool = route["needs_itemized"]
+        timeframe: str = route["timeframe"]
+        is_followup: bool = route["is_followup"]
+        standalone_query: str = route["standalone_query"]
+
+        # Drop stale prior-topic turns when the user starts an unrelated topic
+        active_history = history_messages if is_followup else []
+
+        # Allocate RAG note budget strictly based on routed domains
+        if domains == {"notes"}:
+            sem_match_count, sem_keep_count, sem_extra_starred_cap, recent_limit = 30, 15, 5, 15
+        elif needs_itemized and domains <= {"personal_finance", "splits"}:
+            sem_match_count, sem_keep_count, sem_extra_starred_cap, recent_limit = 10, 5, 2, 3
+        elif domains == {"reminders"}:
+            sem_match_count, sem_keep_count, sem_extra_starred_cap, recent_limit = 12, 6, 2, 6
+        else:
+            sem_match_count, sem_keep_count, sem_extra_starred_cap, recent_limit = 20, 10, 3, 10
+
+        # 1. Embed the router's clean standalone query for sharp semantic recall
+        query_vector = generate_embedding(standalone_query, task_type="RETRIEVAL_QUERY")
+
+        # 2. Search Supabase for the most relevant memories (to allow starred boosts within cap)
         semantic_response = supabase_admin.rpc(
             "match_memories",
             {
                 "query_embedding": query_vector,
                 "match_threshold": 0.2,
                 "filter_user_id": current_user_id,
-                "match_count": 100
+                "match_count": sem_match_count
             }
         ).execute()
         raw_semantic_notes = semantic_response.data or []
         
-        # 3. Fetch the top 30 most recent memories for chronological context (keep at 30 to avoid old notes)
-        recent_response = supabase_admin.table("memories").select("id, raw_text, created_at, is_starred").eq("user_id", current_user_id).order("created_at", desc=True).limit(30).execute()
+        # 3. Fetch the most recent memories for chronological context
+        recent_response = supabase_admin.table("memories").select("id, raw_text, created_at, is_starred").eq("user_id", current_user_id).order("created_at", desc=True).limit(recent_limit).execute()
         raw_recent_notes = recent_response.data or []
         
         # 3.5 Look up the 'is_starred' status for semantic matches
@@ -1674,17 +2171,18 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
             for r in (star_status_res.data or []):
                 starred_map[r["id"]] = r.get("is_starred", False)
                 
-        # 4. Filter lists: take exactly the first 30 semantic matches. Beyond 30 (up to 100), only append if they are starred.
+        # 4. Filter lists based on dynamic query budget
         filtered_semantic = []
+        extra_starred_count = 0
         for i, note in enumerate(raw_semantic_notes):
             is_starred = starred_map.get(note["id"], False)
             note["is_starred"] = is_starred
-            if i < 30:
+            if i < sem_keep_count:
                 filtered_semantic.append(note)
-            elif is_starred:
+            elif is_starred and extra_starred_count < sem_extra_starred_cap:
                 filtered_semantic.append(note)
+                extra_starred_count += 1
                 
-        # For recent notes, just take the 30 we fetched
         filtered_recent = []
         for note in raw_recent_notes:
             is_starred = starred_map.get(note["id"], False)
@@ -1697,24 +2195,34 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
             unique_notes[note["id"]] = note
             
         retrieved_notes = list(unique_notes.values())
+        retrieved_ids = list(unique_notes.keys())
         
-        # Fetch reminders and transactions for all retrieved memories
-        from collections import defaultdict
+        # Only attach domain-relevant extracted child rows to retrieved notes
+        attach_reminders = "reminders" in domains
+        attach_personal_tx = "personal_finance" in domains
+        attach_split_tx = "splits" in domains
+
         reminders_map = defaultdict(list)
         transactions_map = defaultdict(list)
-        if all_ids:
-            reminders_res = supabase_client.table("reminders").select("memory_id, task_name, due_datetime, is_completed").in_("memory_id", all_ids).execute()
-            for r in (reminders_res.data or []):
-                reminders_map[r["memory_id"]].append(r)
-                
-            transactions_res = supabase_client.table("transactions").select("memory_id, transaction_type, amount, currency, description, category, creditor, debtor").in_("memory_id", all_ids).execute()
-            for t in (transactions_res.data or []):
-                transactions_map[t["memory_id"]].append(t)
+        if retrieved_ids:
+            if attach_reminders:
+                reminders_res = supabase_client.table("reminders").select("memory_id, task_name, due_datetime, is_completed").in_("memory_id", retrieved_ids).execute()
+                for r in (reminders_res.data or []):
+                    reminders_map[r["memory_id"]].append(r)
+
+            if attach_personal_tx or attach_split_tx:
+                transactions_res = supabase_client.table("transactions").select("memory_id, transaction_type, amount, currency, description, category, creditor, debtor").in_("memory_id", retrieved_ids).execute()
+                for t in (transactions_res.data or []):
+                    ttype = (t.get("transaction_type") or "").lower()
+                    if ttype == "split" and not attach_split_tx:
+                        continue
+                    if ttype != "split" and not attach_personal_tx:
+                        continue
+                    transactions_map[t["memory_id"]].append(t)
         
         # 4. Format the retrieved memories into a structured context string for the LLM
         context_text = ""
         for index, note in enumerate(retrieved_notes):
-            # parse the ISO date if possible for better formatting, or just use it directly
             dt_str = note.get("created_at", "Unknown")
             try:
                 dt = datetime.fromisoformat(dt_str.replace('Z', '+00:00'))
@@ -1726,7 +2234,7 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
             
             memory_reminders = reminders_map.get(note["id"], [])
             if memory_reminders:
-                context_text += f"  - Extracted Reminders & Notes:\n"
+                context_text += "  - Extracted Reminders:\n"
                 for r in memory_reminders:
                     status = "Completed" if r.get("is_completed") else "Not Completed"
                     r_dt_str = r.get("due_datetime", "")
@@ -1743,7 +2251,7 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
                     
             memory_transactions = transactions_map.get(note["id"], [])
             if memory_transactions:
-                context_text += f"  - Extracted Transactions:\n"
+                context_text += "  - Extracted Transactions:\n"
                 for t in memory_transactions:
                     t_type = t.get("transaction_type")
                     amt = f"{t.get('amount')} {t.get('currency')}"
@@ -1754,7 +2262,44 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
                         cat = t.get("category", "")
                         context_text += f"    * {str(t_type).capitalize()}: {desc} | Amount: {amt} | Category: {cat}\n"
 
+        structured_summary = _build_structured_chat_summary(
+            current_user_id,
+            user_tz,
+            domains=domains,
+            needs_itemized=needs_itemized,
+            timeframe=timeframe,
+        )
         current_datetime = datetime.now(user_tz).strftime("%Y-%m-%d %H:%M Local Time")
+
+        domain_instructions: list[str] = []
+        if "personal_finance" in domains:
+            domain_instructions.append(
+                "- For personal expenditure/income totals, category breakdowns, and comparisons, rely strictly on the EXACT pre-computed figures in the snapshot below."
+            )
+            if needs_itemized:
+                domain_instructions.append(
+                    "- Carefully inspect 'Itemized Personal Transactions' to spot unnecessary purchases, repeated small leaks (e.g., coffees, snacks, deliveries, impulse buys, subscriptions), and specific dates/amounts. Give practical, realistic habit improvements."
+                )
+        if "splits" in domains:
+            domain_instructions.append(
+                "- Use the exact net balances in 'All-Time Split Balances' when asked who owes whom."
+            )
+            if needs_itemized:
+                domain_instructions.append(
+                    "- Reference 'Itemized Split History' when explaining the breakdown with specific people."
+                )
+        if "reminders" in domains:
+            domain_instructions.append(
+                "- Use 'Pending Reminders' as the exact list of upcoming/uncompleted tasks and deadlines."
+            )
+
+        structured_block = (
+            f"\n        Exact Database Snapshot ({', '.join(sorted(domains))}):\n"
+            f'        """\n        {structured_summary}\n        """\n'
+            if structured_summary
+            else ""
+        )
+        domain_rules_text = "\n        ".join(domain_instructions)
 
         system_prompt = f"""
         You are the reasoning core of MemApp, a smart personal cognitive assistant.
@@ -1763,56 +2308,24 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
         Your objective is to answer the user's question accurately using ONLY the verified facts inside the provided context.
         
         General Instructions:
-        - If the user asks for a time-based summary (e.g., "this week", "today", "recent", "pending tasks"), strictly filter the provided memories using their 'Created' dates. Ignore anything outside that timeframe.
-        - If the user asks about pending tasks or general summaries, simply list them out naturally and concisely.
+        - Use any prior conversation turns provided before the latest question to resolve references and stay consistent on follow-ups.
         - Do not use overly robotic language. Do NOT mention that you are an AI or reading from a context block.
-        
-        Financial & Split Instructions (ONLY IF APPLICABLE):
-        - If the user asks about financial splits, balances, or who owes whom, apply strict ledger rules:
-          * Sum up all transactions involving the person mentioned.
-          * Anything the user paid/lent counts as positive (+). Anything the other person paid/returned counts as negative (-).
-          * Compute the final net total carefully.
-          * Example Output Style: "priya gave you 50. You gave him 200. priya paid you 100. So now he has to give you 500 only."
-        
-        Retrieved Memories Context:
+        - If the context lacks the needed details, say so honestly instead of guessing.
+        {domain_rules_text}
+        {structured_block}
+        Retrieved Memories Context (top relevant & recent notes for detail):
         \"\"\"
         {context_text if context_text else "No relevant records found in the user's database."}
         \"\"\"
         """
 
-        # # 4. Construct the system prompt to turn ai model into a reasoning ledger
-        # system_prompt = f"""
-        # You are the reasoning core of MemApp, a personal cognitive assistant specializing in financial ledger tracking. 
-        # Your objective is to answer the user's question using only the verified facts inside the provided context.
-        
-        # Strict Ledger Bookkeeping Protocol:
-        # 1. Identify all transactions involving the specified individual.
-        # 2. Assign a mathematical valuation using a strict sign convention from MY perspective:
-        #    - Outgoing Transactions (+): Any money I paid out, lent, or spent on their behalf means they owe me. Mark as POSITIVE (+).
-        #    - Incoming Transactions (-): Any money they gave me, paid me, or I borrowed means I owe them. Mark as NEGATIVE (-).
-        # 3. Do the step-by-step math evaluation (Sum up the values) but no need to give in final output.
-        # 4. Apply the Final Ledger Rules:
-        #    - If the net sum is POSITIVE (+), that person owes ME that final amount.
-        #    - If the net sum is NEGATIVE (-), I owe THAT PERSON that final amount.
-        # 5. If the context does not contain any relevant transactions, respond with "Based on the provided information, there are no financial interactions to report regarding this individual."
-        # 6. Do NOT make any assumptions or add information that is not explicitly stated in the context. If the context lacks sufficient information to answer the question, say "The provided context does not contain enough information to determine the financial relationship."
-        # 7. No need to show the calculation and evaluation if the context explicitly states the final amount owed. In that case, just confirm the final amount and who owes whom.
-        
-        # Final Output Format (Strictly follow this format):
-        # "Siddharth gave you 30. You gave him 149. He again gave you 20. So now he has to give you 99 only."
+        # 5. Query ai model to compute and rationalize the final answer (only active follow-up history)
+        llm_messages = [{"role": "system", "content": system_prompt}]
+        llm_messages.extend(active_history)
+        llm_messages.append({"role": "user", "content": f"Question: {q}"})
 
-        # Retrieved Memories Context:
-        # \"\"\"
-        # {context_text if context_text else "No relevant records found in the user's database."}
-        # \"\"\"
-        # """
-
-        # 5. Query ai model to compute and rationalize the final answer
         completion = await groq_client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Question: {q}"}
-            ],
+            messages=llm_messages,
             model="openai/gpt-oss-120b",
             temperature=0, # Highly deterministic and factual output
         )
@@ -1821,7 +2334,8 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
             "query": q,
             "answer": completion.choices[0].message.content.strip(),
             "sources_utilized": len(retrieved_notes),
-            "remaining_chats": remaining
+            "remaining_chats": remaining,
+            "daily_limit": DAILY_CHAT_LIMIT,
         }
 
     except Exception as e:
@@ -1829,12 +2343,25 @@ async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_us
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"RAG Engine Error: {str(e)}")
 
-@app.get("/api/chat/status")
-async def get_chat_status(current_user_id: str = Depends(get_current_user)):
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    current_count = chat_usage_tracker[current_user_id][today_str]
-    remaining = max(0, 15 - current_count)
-    return {"status": "success", "remaining_chats": remaining}
+
+@app.post("/api/chat")
+async def chat_with_memories_post(req: ChatRequest, current_user_id: str = Depends(get_current_user)):
+    return await _process_chat_query(
+        q=req.q,
+        timezone_offset=req.timezone_offset,
+        current_user_id=current_user_id,
+        raw_history=req.history,
+    )
+
+
+@app.get("/api/chat")
+async def chat_with_memories(q: str, timezone_offset: str = "+00:00", current_user_id: str = Depends(get_current_user)):
+    return await _process_chat_query(
+        q=q,
+        timezone_offset=timezone_offset,
+        current_user_id=current_user_id,
+        raw_history=[],
+    )
 
 # --- DASHBOARD ENDPOINTS ---
 
