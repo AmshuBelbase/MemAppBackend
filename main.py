@@ -990,6 +990,38 @@ def save_cached_ai_copy(cache_key: str, title: str, body: str) -> None:
         print(f"Failed to save ai_copy_cache for {cache_key}: {e}")
 
 
+def log_notification_history(
+    user_ids: list[str],
+    title: str,
+    body: str,
+    category: str = "general",
+    target_screen: str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    """Persist sent push notifications to notification_history (one row per unique user_id)."""
+    unique_user_ids = list(dict.fromkeys(uid for uid in user_ids if uid))
+    if not unique_user_ids or not (title or "").strip():
+        return
+    try:
+        rows = [
+            {
+                "user_id": uid,
+                "title": title.strip(),
+                "body": (body or "").strip(),
+                "category": category,
+                "target_screen": target_screen,
+                "metadata": metadata or {},
+                "is_read": False,
+            }
+            for uid in unique_user_ids
+        ]
+        # Insert in batches to avoid overly large payloads
+        for i in range(0, len(rows), 200):
+            supabase_admin.table("notification_history").insert(rows[i:i + 200]).execute()
+    except Exception as e:
+        print(f"Failed to log notification history ({category}): {e}")
+
+
 # This endpoint is designed to be triggered by a secure cron job. It checks for any reminders that are due and sends push/email notifications accordingly.
 @app.post("/api/internal/check-reminders")
 async def check_and_send_reminders(authorization: str = Header(None)):
@@ -1270,6 +1302,7 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                                 notif_title = f"Reminder: {task['task_name']}"
                                 notif_body = f"Due {time_left}"
 
+                            task_sent_ok = False
                             for t in tokens_resp.data:
                                 token_str = t["token"]
                                 try:
@@ -1282,11 +1315,25 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                                         token=token_str,
                                     )
                                     messaging.send(message)
+                                    task_sent_ok = True
                                 except messaging.UnregisteredError:
                                     print(f"Token unregistered. Deleting from DB: {token_str}")
                                     supabase_admin.table("fcm_tokens").delete().eq("token", token_str).execute()
                                 except Exception as e:
                                     print(f"Failed to send to token {token_str}: {e}")
+
+                            if task_sent_ok:
+                                log_notification_history(
+                                    user_ids=[user_id],
+                                    title=notif_title,
+                                    body=notif_body,
+                                    category="reminder",
+                                    target_screen="reminders",
+                                    metadata={
+                                        "reminder_id": str(task["id"]),
+                                        "task_name": task.get("task_name"),
+                                    },
+                                )
 
                         print(f"Sent {len(push_tasks_to_send)} push notifications to user {user_id}")
                         
@@ -1304,13 +1351,16 @@ async def check_and_send_reminders(authorization: str = Header(None)):
         try:
             admin_resp = supabase_admin.table("admin_notifications_log").select("*").eq("status", "pending").lte("scheduled_for", now_utc.isoformat()).execute()
             if admin_resp.data:
-                tokens_res = supabase_admin.table("fcm_tokens").select("token").execute()
-                tokens = [t["token"] for t in (tokens_res.data or []) if t.get("token")]
+                tokens_res = supabase_admin.table("fcm_tokens").select("token, user_id").execute()
+                token_rows = [t for t in (tokens_res.data or []) if t.get("token")]
+                tokens = [t["token"] for t in token_rows]
+                token_to_user = {t["token"]: t.get("user_id") for t in token_rows if t.get("user_id")}
                 
                 if tokens:
                     for notif in admin_resp.data:
                         # Multicast can send to up to 500 tokens at a time
                         success_count = 0
+                        notified_user_ids = []
                         for i in range(0, len(tokens), 500):
                             batch = tokens[i:i + 500]
                             message = messaging.MulticastMessage(
@@ -1330,9 +1380,27 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                             )
                             response_fcm = messaging.send_each_for_multicast(message)
                             success_count += response_fcm.success_count
+                            for tok, send_resp in zip(batch, response_fcm.responses):
+                                if send_resp.success and tok in token_to_user:
+                                    notified_user_ids.append(token_to_user[tok])
                         
                         # Update status to sent
                         supabase_admin.table("admin_notifications_log").update({"status": "sent"}).eq("id", notif["id"]).execute()
+                        if notified_user_ids:
+                            channel_id = notif.get("category", "channel_features")
+                            hist_category = "update" if channel_id == "channel_updates" else "feature"
+                            log_notification_history(
+                                user_ids=notified_user_ids,
+                                title=notif["title"],
+                                body=notif["body"],
+                                category=hist_category,
+                                target_screen=notif.get("target_screen", "notes"),
+                                metadata={
+                                    "admin_notification_id": str(notif["id"]),
+                                    "feature_id": notif.get("feature_id"),
+                                    "channel_id": channel_id,
+                                },
+                            )
                         admin_sent_count += 1
                         print(f"Sent scheduled admin notification {notif['id']} to {success_count} devices.")
         except Exception as admin_err:
@@ -2227,6 +2295,7 @@ async def send_daily_drops(authorization: str = Header(None)):
                         notif_body = "Your daily itinerary is ready. Have a great day!"
 
                 # D. Send to all eligible tokens
+                daily_drop_sent_ok = False
                 for token in user_tokens:
                     token_str = token["token"]
                     try:
@@ -2239,6 +2308,7 @@ async def send_daily_drops(authorization: str = Header(None)):
                             token=token_str,
                         )
                         messaging.send(message)
+                        daily_drop_sent_ok = True
                         
                         # Update last_daily_drop_sent_at in DB
                         supabase_admin.table("fcm_tokens").update({"last_daily_drop_sent_at": now_utc.isoformat()}).eq("token", token_str).execute()
@@ -2248,6 +2318,16 @@ async def send_daily_drops(authorization: str = Header(None)):
                         supabase_admin.table("fcm_tokens").delete().eq("token", token_str).execute()
                     except Exception as e:
                         print(f"Failed to send daily drop to token {token_str}: {e}")
+
+                if daily_drop_sent_ok:
+                    log_notification_history(
+                        user_ids=[user_id],
+                        title=notif_title,
+                        body=notif_body,
+                        category="daily_drop",
+                        target_screen="daily_drop",
+                        metadata={"title": notif_title, "content": notif_body},
+                    )
         # --- WEEKLY FEATURE NOTIFICATIONS ---
         feature_notifs_sent = 0
         try:
@@ -2354,6 +2434,12 @@ async def send_daily_drops(authorization: str = Header(None)):
                             body = "Tap here to check it out."
 
                     try:
+                        token_to_user = {
+                            t["token"]: t.get("user_id")
+                            for t in tokens
+                            if t.get("token") and t.get("user_id")
+                        }
+                        notified_user_ids = []
                         for i in range(0, len(promo_tokens), 500):
                             batch = promo_tokens[i:i + 500]
                             message = messaging.MulticastMessage(
@@ -2362,8 +2448,23 @@ async def send_daily_drops(authorization: str = Header(None)):
                                 data={"type": "feature", "feature_id": feature_id, "target_screen": f["screen"]},
                                 android=messaging.AndroidConfig(priority="high", notification=messaging.AndroidNotification(channel_id="channel_features"))
                             )
-                            messaging.send_each_for_multicast(message)
+                            response_fcm = messaging.send_each_for_multicast(message)
                             feature_notifs_sent += len(batch)
+                            for tok, send_resp in zip(batch, response_fcm.responses):
+                                if send_resp.success and tok in token_to_user:
+                                    notified_user_ids.append(token_to_user[tok])
+                        if notified_user_ids:
+                            log_notification_history(
+                                user_ids=notified_user_ids,
+                                title=title,
+                                body=body,
+                                category="feature",
+                                target_screen=f.get("screen"),
+                                metadata={
+                                    "feature_id": feature_id,
+                                    "feature_name": f.get("name"),
+                                },
+                            )
                     except Exception as e:
                         print(f"Failed to send feature promo for {feature_id}: {e}")
 
@@ -2535,6 +2636,90 @@ async def bulk_update_timezone(request: BulkUpdateTzRequest, current_user_id: st
         return {"status": "success", "updated_count": updated_count}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# --- NOTIFICATION HISTORY ENDPOINTS ---
+
+@app.get("/api/notifications")
+async def get_notification_history(
+    limit: int = 50,
+    offset: int = 0,
+    current_user_id: str = Depends(get_current_user),
+):
+    try:
+        safe_limit = max(1, min(limit, 100))
+        safe_offset = max(0, offset)
+
+        res = (
+            supabase_admin.table("notification_history")
+            .select("id, title, body, category, target_screen, metadata, is_read, created_at", count="exact")
+            .eq("user_id", current_user_id)
+            .order("created_at", desc=True)
+            .range(safe_offset, safe_offset + safe_limit - 1)
+            .execute()
+        )
+        unread_res = (
+            supabase_admin.table("notification_history")
+            .select("id", count="exact")
+            .eq("user_id", current_user_id)
+            .eq("is_read", False)
+            .limit(1)
+            .execute()
+        )
+        return {
+            "status": "success",
+            "results": res.data or [],
+            "total_count": res.count if res.count is not None else len(res.data or []),
+            "unread_count": unread_res.count if unread_res.count is not None else 0,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch notification history: {str(e)}")
+
+
+@app.put("/api/notifications/read-all")
+async def mark_all_notifications_read(current_user_id: str = Depends(get_current_user)):
+    try:
+        supabase_admin.table("notification_history").update({"is_read": True}).eq("user_id", current_user_id).eq("is_read", False).execute()
+        return {"status": "success"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to mark all notifications read: {str(e)}")
+
+
+@app.put("/api/notifications/{notification_id}/read")
+async def mark_notification_read(notification_id: str, current_user_id: str = Depends(get_current_user)):
+    try:
+        res = (
+            supabase_admin.table("notification_history")
+            .update({"is_read": True})
+            .eq("id", notification_id)
+            .eq("user_id", current_user_id)
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        return {"status": "success"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to mark notification read: {str(e)}")
+
+
+@app.delete("/api/notifications/{notification_id}")
+async def delete_notification(notification_id: str, current_user_id: str = Depends(get_current_user)):
+    try:
+        supabase_admin.table("notification_history").delete().eq("id", notification_id).eq("user_id", current_user_id).execute()
+        return {"status": "success"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete notification: {str(e)}")
+
+
+@app.delete("/api/notifications")
+async def clear_notification_history(current_user_id: str = Depends(get_current_user)):
+    try:
+        supabase_admin.table("notification_history").delete().eq("user_id", current_user_id).execute()
+        return {"status": "success"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to clear notification history: {str(e)}")
+
 
 if __name__ == "__main__":
     import uvicorn

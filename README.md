@@ -77,8 +77,39 @@ This is the FastAPI backend for the Katch project. It acts as the core engine po
        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
    );
    ```
-6. Place your Firebase Admin SDK configuration at `firebase-adminsdk.json`.
-7. Run the server:
+6. Ensure the Supabase `notification_history` table exists with RLS enabled (stores per-user push notification history for reminders, Daily Drops, feature spotlights, and admin updates):
+   ```sql
+   CREATE TABLE IF NOT EXISTS public.notification_history (
+       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+       user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+       title TEXT NOT NULL,
+       body TEXT NOT NULL,
+       category TEXT NOT NULL DEFAULT 'general',
+       target_screen TEXT,
+       metadata JSONB DEFAULT '{}'::jsonb,
+       is_read BOOLEAN NOT NULL DEFAULT FALSE,
+       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   );
+
+   CREATE INDEX IF NOT EXISTS idx_notification_history_user_created
+       ON public.notification_history (user_id, created_at DESC);
+
+   ALTER TABLE public.notification_history ENABLE ROW LEVEL SECURITY;
+
+   CREATE POLICY "Users can view their own notifications"
+       ON public.notification_history FOR SELECT
+       USING (auth.uid() = user_id);
+
+   CREATE POLICY "Users can update their own notifications"
+       ON public.notification_history FOR UPDATE
+       USING (auth.uid() = user_id);
+
+   CREATE POLICY "Users can delete their own notifications"
+       ON public.notification_history FOR DELETE
+       USING (auth.uid() = user_id);
+   ```
+7. Place your Firebase Admin SDK configuration at `firebase-adminsdk.json`.
+8. Run the server:
    ```bash
    uvicorn main:app --reload --host 0.0.0.1 --port 8000
    ```
