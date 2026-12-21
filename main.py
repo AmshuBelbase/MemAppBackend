@@ -944,7 +944,53 @@ async def search_memories(q: str, current_user_id: str = Depends(get_current_use
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Search Engine Error: {str(e)}")
 
-# This endpoint is designed to be triggered by a secure cron job every hour. It checks for any reminders that are due within the next hour and sends email notifications accordingly.
+_ai_copy_memory_cache: dict[str, dict[str, str]] = {}
+
+def get_cached_ai_copy(cache_key: str) -> dict | None:
+    """Return last saved AI notification copy for cache_key from Supabase (with in-memory fallback)."""
+    try:
+        res = (
+            supabase_admin.table("ai_copy_cache")
+            .select("title, body")
+            .eq("cache_key", cache_key)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            row = res.data[0]
+            title = (row.get("title") or "").strip()
+            body = (row.get("body") or "").strip()
+            if title and body:
+                copy = {"title": title, "body": body}
+                _ai_copy_memory_cache[cache_key] = copy
+                return copy
+    except Exception as e:
+        print(f"Failed to read ai_copy_cache for {cache_key}: {e}")
+    return _ai_copy_memory_cache.get(cache_key)
+
+
+def save_cached_ai_copy(cache_key: str, title: str, body: str) -> None:
+    """Persist last successful AI notification copy to Supabase (and in-memory cache)."""
+    title = (title or "").strip()
+    body = (body or "").strip()
+    if not title or not body:
+        return
+    _ai_copy_memory_cache[cache_key] = {"title": title, "body": body}
+    try:
+        supabase_admin.table("ai_copy_cache").upsert(
+            {
+                "cache_key": cache_key,
+                "title": title,
+                "body": body,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            on_conflict="cache_key",
+        ).execute()
+    except Exception as e:
+        print(f"Failed to save ai_copy_cache for {cache_key}: {e}")
+
+
+# This endpoint is designed to be triggered by a secure cron job. It checks for any reminders that are due and sends push/email notifications accordingly.
 @app.post("/api/internal/check-reminders")
 async def check_and_send_reminders(authorization: str = Header(None)):
     # 1. Security Check: Ensure only your authorized cron job can trigger this
@@ -953,11 +999,23 @@ async def check_and_send_reminders(authorization: str = Header(None)):
         raise HTTPException(status_code=401, detail="Unauthorized cron trigger")
 
     def format_remaining_time(due_dt: datetime, now: datetime) -> str:
-        """Returns a human-friendly remaining time string."""
+        """Returns a human-friendly remaining or overdue time string."""
         delta = due_dt - now
         total_seconds = int(delta.total_seconds())
         if total_seconds <= 0:
-            return "right now"
+            overdue_seconds = abs(total_seconds)
+            if overdue_seconds < 60:
+                return "right now"
+            overdue_minutes = overdue_seconds // 60
+            overdue_hours = overdue_minutes // 60
+            overdue_days = overdue_hours // 24
+            if overdue_days >= 1:
+                rem_hours = overdue_hours % 24
+                return f"overdue by {overdue_days}d {rem_hours}h" if rem_hours > 0 else f"overdue by {overdue_days}d"
+            if overdue_hours >= 1:
+                rem_mins = overdue_minutes % 60
+                return f"overdue by {overdue_hours}h {rem_mins}m" if rem_mins > 0 else f"overdue by {overdue_hours} hour{'s' if overdue_hours > 1 else ''}"
+            return f"overdue by {overdue_minutes} minute{'s' if overdue_minutes != 1 else ''}"
         minutes = total_seconds // 60
         hours = minutes // 60
         if hours >= 1:
@@ -969,9 +1027,10 @@ async def check_and_send_reminders(authorization: str = Header(None)):
 
     async def generate_ai_notifications(task_list: list) -> dict:
         """
-        Makes ONE API call for all tasks of a user to protect token usage.
-        Returns a dict mapping task_name -> {title, body}.
-        Falls back to plain text if the call fails.
+        Makes ONE API call for all tasks of a user using openai/gpt-oss-20b.
+        Caches successful output per reminder ID in Supabase.
+        On limit/error/invalid output, falls back to the last cached AI copy,
+        or returns no entry so the caller uses the normal template.
         """
         task_names = [t["task_name"] for t in task_list]
         prompt = (
@@ -983,25 +1042,56 @@ async def check_and_send_reminders(authorization: str = Header(None)):
             '{"notifications": [{"task": "<original task name>", "title": "...", "body": "..."}]}\n\n'
             f"Tasks:\n{chr(10).join(f'- {n}' for n in task_names)}"
         )
+        result: dict[str, dict[str, str]] = {}
         try:
             completion = await groq_client.chat.completions.create(
                 messages=[{"role": "user", "content": prompt}],
-                model="openai/gpt-oss-120b",
+                model="openai/gpt-oss-20b",
                 temperature=0.8,
                 response_format={"type": "json_object"}
             )
             import json as _json
             raw = completion.choices[0].message.content.strip()
-            # The model may return either an array or {"notifications": [...]}
             parsed = _json.loads(raw)
             if isinstance(parsed, list):
                 items = parsed
+            elif isinstance(parsed, dict):
+                items = parsed.get("notifications")
+                if not isinstance(items, list):
+                    items = next((v for v in parsed.values() if isinstance(v, list)), [])
             else:
-                items = next(iter(parsed.values()))
-            return {item["task"]: {"title": item["title"], "body": item["body"]} for item in items}
+                items = []
+
+            ai_by_name = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                t_name = str(item.get("task") or "").strip()
+                t_title = str(item.get("title") or "").strip()
+                t_body = str(item.get("body") or "").strip()
+                if t_name and t_title and t_body:
+                    ai_by_name[t_name] = {"title": t_title, "body": t_body}
+
+            for task in task_list:
+                task_id = str(task["id"])
+                cache_key = f"reminder_push:{task_id}"
+                generated = ai_by_name.get(task["task_name"])
+                if generated:
+                    save_cached_ai_copy(cache_key, generated["title"], generated["body"])
+                    result[task_id] = generated
+                else:
+                    cached = get_cached_ai_copy(cache_key)
+                    if cached:
+                        result[task_id] = cached
+            return result
         except Exception as ai_err:
-            print(f"AI notification generation failed: {ai_err}")
-            return {}
+            print(f"AI notification generation failed (falling back to cache/template): {ai_err}")
+            for task in task_list:
+                task_id = str(task["id"])
+                cached = get_cached_ai_copy(f"reminder_push:{task_id}")
+                if cached:
+                    result[task_id] = cached
+            return result
 
     try:
         now_utc = datetime.now(timezone.utc)
@@ -1086,6 +1176,7 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                         
                 # Check push logic
                 last_push_str = task.get("last_push_sent_at")
+                last_push_dt = None
                 if last_push_str:
                     try:
                         last_push_dt = datetime.fromisoformat(last_push_str.replace("Z", "+00:00"))
@@ -1103,9 +1194,13 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                     if delta_minutes <= 10 and minutes_since_push == float('inf'):
                         should_push = True
                 else:
-                    # Non-recurring: The Milestone Strategy
-                    if delta_minutes <= 15:
-                        if minutes_since_push >= 15:
+                    # Non-recurring: pre-due milestones + ONE final push in [-60, +15] min window.
+                    # After 60 minutes overdue, push notifications stop and on-device 6h recurring alarms take over.
+                    if delta_minutes < -60:
+                        should_push = False
+                    elif delta_minutes <= 15:
+                        due_window_start = dt_obj - timedelta(minutes=15)
+                        if last_push_dt is None or last_push_dt < due_window_start:
                             should_push = True
                     elif delta_minutes <= 60:
                         if minutes_since_push >= 60:
@@ -1121,10 +1216,7 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                 if should_push:
                     push_tasks_to_send.append(task)
 
-            # 6. Generate AI notification copy for this user's push tasks
-            ai_copy = await generate_ai_notifications(push_tasks_to_send) if push_tasks_to_send else {}
-
-            # 7. Send a SINGLE packed email for all email_tasks
+            # 6. Send a SINGLE packed email for all email_tasks
             if email_tasks_to_send:
                 try:
                     user_record = supabase_admin.auth.admin.get_user_by_id(user_id)
@@ -1160,16 +1252,17 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                 except Exception as email_err:
                     print(f"Failed to send email to user {user_id}: {email_err}")
 
-            # 8. Send individual FCM push notifications
+            # 7. Check FCM tokens BEFORE calling Groq so ghost users never trigger LLM calls
             if push_tasks_to_send:
                 try:
                     tokens_resp = supabase_admin.table("fcm_tokens").select("token").eq("user_id", user_id).execute()
                     if tokens_resp.data:
+                        ai_copy = await generate_ai_notifications(push_tasks_to_send)
                         for task in push_tasks_to_send:
                             dt_obj = datetime.fromisoformat(task["due_datetime"].replace("Z", "+00:00"))
                             time_left = format_remaining_time(dt_obj, now_utc)
 
-                            copy = ai_copy.get(task["task_name"])
+                            copy = ai_copy.get(str(task["id"]))
                             if copy:
                                 notif_title = copy["title"]
                                 notif_body = f"{copy['body']} ({time_left})"
@@ -1201,6 +1294,8 @@ async def check_and_send_reminders(authorization: str = Header(None)):
                         for t in push_tasks_to_send:
                             supabase_admin.table("reminders").update({"last_push_sent_at": now_utc.isoformat()}).eq("id", t["id"]).execute()
                             sent_count += 1
+                    else:
+                        print(f"Skipping AI copy & push for user {user_id}: no registered FCM tokens.")
                 except Exception as push_err:
                     print(f"Failed to process push notifications for user {user_id}: {push_err}")
 
@@ -2053,105 +2148,130 @@ async def send_daily_drops(authorization: str = Header(None)):
                 
                 tokens_to_send.append(token)
 
-        if not tokens_to_send:
-            return {"status": "success", "message": "No daily drops to send at this hour."}
-
-        # 3. Group by user_id to generate content efficiently
-        from collections import defaultdict
-        user_tokens_map = defaultdict(list)
-        for t in tokens_to_send:
-            user_tokens_map[t["user_id"]].append(t)
-
+        # 3. Group by user_id to generate daily drop content efficiently
         sent_count = 0
-        for user_id, user_tokens in user_tokens_map.items():
+        if tokens_to_send:
+            from collections import defaultdict
+            user_tokens_map = defaultdict(list)
+            for t in tokens_to_send:
+                user_tokens_map[t["user_id"]].append(t)
+
+            for user_id, user_tokens in user_tokens_map.items():
             # Get user's timezone from the first token for date filtering
-            first_token_tz = user_tokens[0].get("timezone_offset", "+00:00")
-            sign = 1 if first_token_tz[0] == '+' else -1
-            parts = first_token_tz[1:].split(':')
-            user_tz = timezone(timedelta(hours=sign * int(parts[0]), minutes=sign * int(parts[1] if len(parts) > 1 else 0)))
-            local_time = now_utc.astimezone(user_tz)
-            today_date_str = local_time.strftime("%Y-%m-%d")
+                first_token_tz = user_tokens[0].get("timezone_offset", "+00:00")
+                sign = 1 if first_token_tz[0] == '+' else -1
+                parts = first_token_tz[1:].split(':')
+                user_tz = timezone(timedelta(hours=sign * int(parts[0]), minutes=sign * int(parts[1] if len(parts) > 1 else 0)))
+                local_time = now_utc.astimezone(user_tz)
+                today_date_str = local_time.strftime("%Y-%m-%d")
 
-            # A. Fetch today's tasks
-            reminders_resp = supabase_admin.table("reminders").select("*").eq("user_id", user_id).eq("is_completed", False).execute()
-            all_reminders = reminders_resp.data or []
-            
-            todays_tasks = []
-            for r in all_reminders:
-                try:
-                    dt = datetime.fromisoformat(r["due_datetime"].replace("Z", "+00:00")).astimezone(user_tz)
-                    if dt.strftime("%Y-%m-%d") == today_date_str:
-                        todays_tasks.append(r["task_name"])
-                except:
-                    pass
+                # A. Fetch today's tasks
+                reminders_resp = supabase_admin.table("reminders").select("*").eq("user_id", user_id).eq("is_completed", False).execute()
+                all_reminders = reminders_resp.data or []
+                
+                todays_tasks = []
+                for r in all_reminders:
+                    try:
+                        dt = datetime.fromisoformat(r["due_datetime"].replace("Z", "+00:00")).astimezone(user_tz)
+                        if dt.strftime("%Y-%m-%d") == today_date_str:
+                            todays_tasks.append(r["task_name"])
+                    except:
+                        pass
 
-            # B. Fetch recent memories for context
-            memories_resp = supabase_admin.table("memories").select("raw_text").eq("user_id", user_id).order("created_at", desc=True).limit(10).execute()
-            recent_memories = [m["raw_text"] for m in (memories_resp.data or [])]
+                # B. Fetch recent memories for context
+                memories_resp = supabase_admin.table("memories").select("raw_text").eq("user_id", user_id).order("created_at", desc=True).limit(10).execute()
+                recent_memories = [m["raw_text"] for m in (memories_resp.data or [])]
 
-            # C. Generate Daily Drop content
-            tasks_context = "\n".join(f"- {t}" for t in todays_tasks) if todays_tasks else "No specific tasks scheduled for today."
-            memories_context = "\n".join(f"- {m}" for m in recent_memories)
+                # C. Generate Daily Drop content
+                tasks_context = "\n".join(f"- {t}" for t in todays_tasks) if todays_tasks else "No specific tasks scheduled for today."
+                memories_context = "\n".join(f"- {m}" for m in recent_memories)
 
-            system_prompt = (
-                "You are MemApp, a highly intelligent and empathetic personal cognitive assistant. "
-                "Your job is to generate a 'Daily Drop' morning push notification for the user. "
-                "It should be meaningful, highly relatable to their recent thoughts, and set a positive tone for the day.\n\n"
-                f"Today's Tasks:\n{tasks_context}\n\n"
-                f"Recent User Thoughts/Memories:\n{memories_context}\n\n"
-                "Instructions:\n"
-                "1. Acknowledge their tasks if they have any, or encourage them if they don't.\n"
-                "2. Weave in a subtle, relatable motivational thought or insight based on their recent memories (e.g., if they talked about stress, offer calm; if they talked about a project, offer focus).\n"
-                "3. Keep it brief! Max 2 short sentences for the body, as it's a push notification.\n"
-                "4. Return ONLY a valid JSON object in this exact format:\n"
-                '{"title": "Good morning! ☀️", "body": "Your relatable message here..."}'
-            )
-
-            try:
-                completion = await groq_client.chat.completions.create(
-                    messages=[{"role": "system", "content": system_prompt}],
-                    model="openai/gpt-oss-120b",
-                    temperature=0.7,
-                    response_format={"type": "json_object"}
+                system_prompt = (
+                    "You are MemApp, a highly intelligent and empathetic personal cognitive assistant. "
+                    "Your job is to generate a 'Daily Drop' morning push notification for the user. "
+                    "It should be meaningful, highly relatable to their recent thoughts, and set a positive tone for the day.\n\n"
+                    f"Today's Tasks:\n{tasks_context}\n\n"
+                    f"Recent User Thoughts/Memories:\n{memories_context}\n\n"
+                    "Instructions:\n"
+                    "1. Acknowledge their tasks if they have any, or encourage them if they don't.\n"
+                    "2. Weave in a subtle, relatable motivational thought or insight based on their recent memories (e.g., if they talked about stress, offer calm; if they talked about a project, offer focus).\n"
+                    "3. Keep it brief! Max 2 short sentences for the body, as it's a push notification.\n"
+                    "4. Return ONLY a valid JSON object in this exact format:\n"
+                    '{"title": "Good morning! ☀️", "body": "Your relatable message here..."}'
                 )
-                import json as _json
-                raw = completion.choices[0].message.content.strip()
-                ai_msg = _json.loads(raw)
-                notif_title = ai_msg.get("title", "Daily Drop")
-                notif_body = ai_msg.get("body", "Good morning! Ready for the day?")
-            except Exception as e:
-                print(f"Failed to generate daily drop for user {user_id}: {e}")
-                notif_title = "Morning! ☀️"
-                notif_body = "Your daily itinerary is ready. Have a great day!"
 
-            # D. Send to all eligible tokens
-            for token in user_tokens:
-                token_str = token["token"]
+                daily_drop_cache_key = f"daily_drop:{user_id}"
                 try:
-                    message = messaging.Message(
-                        notification=messaging.Notification(
-                            title=notif_title,
-                            body=notif_body,
-                        ),
-                        data={"screen": "daily_drop", "content": notif_body, "title": notif_title},
-                        token=token_str,
+                    completion = await groq_client.chat.completions.create(
+                        messages=[{"role": "system", "content": system_prompt}],
+                        model="openai/gpt-oss-20b",
+                        temperature=0.7,
+                        response_format={"type": "json_object"}
                     )
-                    messaging.send(message)
-                    
-                    # Update last_daily_drop_sent_at in DB
-                    supabase_admin.table("fcm_tokens").update({"last_daily_drop_sent_at": now_utc.isoformat()}).eq("token", token_str).execute()
-                    sent_count += 1
-                except messaging.UnregisteredError:
-                    print(f"Token unregistered. Deleting from DB: {token_str}")
-                    supabase_admin.table("fcm_tokens").delete().eq("token", token_str).execute()
+                    import json as _json
+                    raw = completion.choices[0].message.content.strip()
+                    ai_msg = _json.loads(raw)
+                    notif_title = (ai_msg.get("title") or "").strip() if isinstance(ai_msg, dict) else ""
+                    notif_body = (ai_msg.get("body") or "").strip() if isinstance(ai_msg, dict) else ""
+                    if not notif_title or not notif_body:
+                        raise ValueError("Daily drop AI output missing non-empty title/body")
+                    save_cached_ai_copy(daily_drop_cache_key, notif_title, notif_body)
                 except Exception as e:
-                    print(f"Failed to send daily drop to token {token_str}: {e}")
+                    print(f"Failed to generate daily drop for user {user_id} (falling back to cache/template): {e}")
+                    cached = get_cached_ai_copy(daily_drop_cache_key)
+                    if cached:
+                        notif_title = cached["title"]
+                        notif_body = cached["body"]
+                    else:
+                        notif_title = "Morning! ☀️"
+                        notif_body = "Your daily itinerary is ready. Have a great day!"
+
+                # D. Send to all eligible tokens
+                for token in user_tokens:
+                    token_str = token["token"]
+                    try:
+                        message = messaging.Message(
+                            notification=messaging.Notification(
+                                title=notif_title,
+                                body=notif_body,
+                            ),
+                            data={"screen": "daily_drop", "content": notif_body, "title": notif_title},
+                            token=token_str,
+                        )
+                        messaging.send(message)
+                        
+                        # Update last_daily_drop_sent_at in DB
+                        supabase_admin.table("fcm_tokens").update({"last_daily_drop_sent_at": now_utc.isoformat()}).eq("token", token_str).execute()
+                        sent_count += 1
+                    except messaging.UnregisteredError:
+                        print(f"Token unregistered. Deleting from DB: {token_str}")
+                        supabase_admin.table("fcm_tokens").delete().eq("token", token_str).execute()
+                    except Exception as e:
+                        print(f"Failed to send daily drop to token {token_str}: {e}")
         # --- WEEKLY FEATURE NOTIFICATIONS ---
         feature_notifs_sent = 0
         try:
-            import hashlib
             import random
-            
+
+            # Determine the dynamic execution window (prev_run_utc, now_utc] so promos work
+            # for ANY cron interval (10m, 20m, 1h, etc.) and tolerate execution jitter.
+            cron_state_key = "cron_state:daily_drops_last_run"
+            prev_run_utc = None
+            state_record = get_cached_ai_copy(cron_state_key)
+            if state_record and state_record.get("body"):
+                try:
+                    prev_run_utc = datetime.fromisoformat(state_record["body"].replace("Z", "+00:00"))
+                    if prev_run_utc.tzinfo is None:
+                        prev_run_utc = prev_run_utc.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    prev_run_utc = None
+            if prev_run_utc is None:
+                prev_run_utc = now_utc - timedelta(hours=1)
+            # Cap catch-up window to 24h so resuming a long-paused cron won't blast a full week.
+            min_window_start = now_utc - timedelta(hours=24)
+            if prev_run_utc < min_window_start:
+                prev_run_utc = min_window_start
+
             # Fetch all features dynamically from the database
             feat_resp = supabase_admin.table("app_features").select("*").execute()
             feat_dict = {f["id"]: f for f in (feat_resp.data or [])}
@@ -2159,64 +2279,96 @@ async def send_daily_drops(authorization: str = Header(None)):
             num_features = len(FEATURES)
 
             features_to_send_by_id = {}
-            for token_record in users_by_token:
-                token = token_record.get("fcm_token")
-                if not token: continue
-                offset_str = token_record.get("timezone_offset", "+00:00")
-                if not offset_str: offset_str = "+00:00"
-                try:
-                    sign = 1 if offset_str[0] == '+' else -1
-                    parts = offset_str[1:].split(':')
-                    offset = timedelta(hours=sign * int(parts[0]), minutes=sign * int(parts[1] if len(parts) > 1 else 0))
-                    local_time = now_utc + offset
-                    
-                    day_of_week = local_time.weekday()
-                    current_hour = local_time.hour
-                    current_minute_bucket = (local_time.minute // 10) * 10
-                    
-                    # Seed RNG uniquely for this user, for this specific week
-                    week_number = local_time.isocalendar()[1]
-                    year = local_time.year
-                    rng = random.Random(f"{token}_{year}_{week_number}")
-                    
-                    # Dynamically allocate features evenly across 7 days
-                    days = [i % 7 for i in range(num_features)]
-                    rng.shuffle(days)
-                    
-                    for i, feature_id in enumerate(FEATURES):
-                        assigned_day = days[i]
-                        target_hour = rng.randint(9, 20)
-                        target_minute_bucket = rng.randrange(0, 60, 10)
-                        
-                        if assigned_day == day_of_week and current_hour == target_hour and current_minute_bucket == target_minute_bucket:
-                            features_to_send_by_id.setdefault(feature_id, []).append(token)
-                except Exception:
-                    pass
+            if num_features > 0 and prev_run_utc < now_utc:
+                for token_record in tokens:
+                    token = token_record.get("token")
+                    if not token: continue
+                    offset_str = token_record.get("timezone_offset") or "+00:00"
+                    try:
+                        sign = 1 if offset_str[0] == '+' else -1
+                        parts = offset_str[1:].split(':')
+                        offset = timedelta(hours=sign * int(parts[0]), minutes=sign * int(parts[1] if len(parts) > 1 else 0))
+
+                        # Check ISO week(s) overlapped by (prev_run_utc, now_utc] in the token's local time.
+                        prev_local = prev_run_utc + offset
+                        now_local = now_utc + offset
+                        candidate_mondays = []
+                        for dt_ref in (prev_local, now_local):
+                            monday = (dt_ref - timedelta(days=dt_ref.weekday())).replace(
+                                hour=0, minute=0, second=0, microsecond=0
+                            )
+                            if monday not in candidate_mondays:
+                                candidate_mondays.append(monday)
+
+                        for week_monday_local in candidate_mondays:
+                            iso_year, iso_week, _ = week_monday_local.isocalendar()
+                            # Seed RNG uniquely for this token, for this specific week
+                            rng = random.Random(f"{token}_{iso_year}_{iso_week}")
+
+                            # Dynamically allocate features evenly across 7 days
+                            days = [i % 7 for i in range(num_features)]
+                            rng.shuffle(days)
+
+                            for i, feature_id in enumerate(FEATURES):
+                                assigned_day = days[i]
+                                target_hour = rng.randint(9, 20)
+                                target_minute = rng.randrange(0, 60)
+
+                                target_local = week_monday_local + timedelta(
+                                    days=assigned_day, hours=target_hour, minutes=target_minute
+                                )
+                                target_utc = target_local - offset
+
+                                if prev_run_utc < target_utc <= now_utc:
+                                    features_to_send_by_id.setdefault(feature_id, []).append(token)
+                    except Exception:
+                        pass
 
             if features_to_send_by_id:
-                for feature_id, tokens in features_to_send_by_id.items():
+                for feature_id, promo_tokens in features_to_send_by_id.items():
                     if feature_id not in feat_dict: continue
+                    # Deduplicate tokens just in case
+                    promo_tokens = list(dict.fromkeys(promo_tokens))
                     f = feat_dict[feature_id]
+                    feature_cache_key = f"feature_promo:{feature_id}"
                     prompt = f"Generate an engaging, short push notification title and body to remind users about our app's {f['name']} feature. Here is what it does: {f['description']} Here is how to use it: {f['usage']} Ensure the notification body is exciting and encourages them to try it out. Keep it very brief. Return ONLY a JSON object with 'title' and 'body' keys."
                     try:
                         completion = await groq_client.chat.completions.create(
                             messages=[{"role": "system", "content": prompt}],
-                            model="llama3-8b-8192", temperature=0.7, response_format={"type": "json_object"},
+                            model="openai/gpt-oss-20b", temperature=0.7, response_format={"type": "json_object"},
                         )
-                        ai_response = json.loads(completion.choices[0].message.content)
-                        title = ai_response.get("title", f"Try {f['name']}!")
-                        body = ai_response.get("body", "Tap here to check it out.")
-                        
-                        message = messaging.MulticastMessage(
-                            tokens=tokens,
-                            notification=messaging.Notification(title=title, body=body),
-                            data={"type": "feature", "feature_id": feature_id, "target_screen": f["screen"]},
-                            android=messaging.AndroidConfig(priority="high", notification=messaging.AndroidNotification(channel_id="channel_features"))
-                        )
-                        messaging.send_each_for_multicast(message)
-                        feature_notifs_sent += len(tokens)
+                        ai_response = json.loads(completion.choices[0].message.content.strip())
+                        title = (ai_response.get("title") or "").strip() if isinstance(ai_response, dict) else ""
+                        body = (ai_response.get("body") or "").strip() if isinstance(ai_response, dict) else ""
+                        if not title or not body:
+                            raise ValueError("Feature promo AI output missing non-empty title/body")
+                        save_cached_ai_copy(feature_cache_key, title, body)
+                    except Exception as e:
+                        print(f"Failed to generate feature promo copy for {feature_id} (falling back to cache/template): {e}")
+                        cached = get_cached_ai_copy(feature_cache_key)
+                        if cached:
+                            title = cached["title"]
+                            body = cached["body"]
+                        else:
+                            title = f"Try {f['name']}!"
+                            body = "Tap here to check it out."
+
+                    try:
+                        for i in range(0, len(promo_tokens), 500):
+                            batch = promo_tokens[i:i + 500]
+                            message = messaging.MulticastMessage(
+                                tokens=batch,
+                                notification=messaging.Notification(title=title, body=body),
+                                data={"type": "feature", "feature_id": feature_id, "target_screen": f["screen"]},
+                                android=messaging.AndroidConfig(priority="high", notification=messaging.AndroidNotification(channel_id="channel_features"))
+                            )
+                            messaging.send_each_for_multicast(message)
+                            feature_notifs_sent += len(batch)
                     except Exception as e:
                         print(f"Failed to send feature promo for {feature_id}: {e}")
+
+            # Persist the latest execution timestamp for the next dynamic window
+            save_cached_ai_copy(cron_state_key, "daily_drops_last_run", now_utc.isoformat())
         except Exception as e:
             print(f"Error checking feature promos: {e}")
         # --- END WEEKLY FEATURE NOTIFICATIONS ---
@@ -2285,20 +2437,29 @@ async def generate_feature_notification(req: FeatureNotificationRequest, current
         Return ONLY a JSON object with 'title' and 'body' keys.
         """
     
+    feature_cache_key = f"feature_promo:{req.feature_id}"
     try:
         completion = await groq_client.chat.completions.create(
             messages=[{"role": "system", "content": system_prompt}],
-            model="openai/gpt-oss-120b",
+            model="openai/gpt-oss-20b",
             temperature=0.7,
             response_format={"type": "json_object"}
         )
         data = json.loads(completion.choices[0].message.content.strip())
-        notif_title = data.get("title", f"Try {req.feature_name}!")
-        notif_body = data.get("body", req.description)
+        notif_title = (data.get("title") or "").strip() if isinstance(data, dict) else ""
+        notif_body = (data.get("body") or "").strip() if isinstance(data, dict) else ""
+        if not notif_title or not notif_body:
+            raise ValueError("Feature notification AI output missing non-empty title/body")
+        save_cached_ai_copy(feature_cache_key, notif_title, notif_body)
     except Exception as e:
-        print(f"Feature Notification LLM Error: {e}")
-        notif_title = f"Try {req.feature_name}!"
-        notif_body = req.description
+        print(f"Feature Notification LLM Error (falling back to cache/template): {e}")
+        cached = get_cached_ai_copy(feature_cache_key)
+        if cached:
+            notif_title = cached["title"]
+            notif_body = cached["body"]
+        else:
+            notif_title = f"Try {req.feature_name}!"
+            notif_body = req.description
         
     return {"status": "success", "title": notif_title, "body": notif_body}
 
