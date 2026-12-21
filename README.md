@@ -44,7 +44,7 @@ This is the FastAPI backend for the Katch project. It acts as the core engine po
 - **AI Brain & Vector Search**: Vectorizes raw text using Google's Gemini embeddings (`gemini-embedding-001`) and performs fast Cosine Similarity searches via Supabase's `pgvector`.
 - **Advanced LLM Extraction & Scheduling**: Background workers process transcripts to autonomously detect tasks, dates, and recurring schedules. Supports extracting complex recurrence rules (e.g. daily, weekly).
 - **Financial Categorization (Personal & Split)**: Intelligent classification of expenses, incomes, and split transactions. Automatically assigns personal transactions to custom categories, while separately calculating debt balances for Splitwise-style transactions.
-- **Automated Notifications & Offline Support**: A cron-triggered worker dispatches push notifications (via FCM) and consolidated email digests (via Brevo API). The backend perfectly formats timestamps so the frontend can trigger offline device alarms that ring unconditionally.
+- **Automated Notifications & Offline Support**: Cron-triggered workers (`/api/internal/check-reminders` and `/api/internal/daily-drops`) dispatch push notifications (via FCM), morning Daily Drops, dynamic-window weekly feature spotlights (500-token multicast batches), and consolidated email digests (via Brevo API). Overdue non-recurring pushes fire once inside `[-60m, +15m]` and stop after 60 minutes overdue so on-device 6-hour alarms can take over. Lightweight notification copy uses `openai/gpt-oss-20b` (separate from `openai/gpt-oss-120b` extraction/chat/RAG) with persistent Supabase `ai_copy_cache` fallback (last AI copy → template), and `fcm_tokens` are checked before calling Groq.
 - **Custom OTP Authentication**: Implements dynamic 6-digit OTP generation and verification endpoints, seamlessly integrating with Supabase Auth while utilizing custom Brevo email templates.
 
 ## Setup Instructions
@@ -67,8 +67,18 @@ This is the FastAPI backend for the Katch project. It acts as the core engine po
    - `SUPABASE_SERVICE_ROLE_KEY`
    - `BREVO_API_KEY`
    - `BREVO_SENDER_EMAIL`
-5. Place your Firebase Admin SDK configuration at `firebase-adminsdk.json`.
-6. Run the server:
+   - `CRON_SECRET`
+5. Ensure the Supabase `ai_copy_cache` table exists with RLS enabled (accessed via `supabase_admin` / `SUPABASE_SERVICE_ROLE_KEY`):
+   ```sql
+   CREATE TABLE IF NOT EXISTS public.ai_copy_cache (
+       cache_key TEXT PRIMARY KEY,
+       title TEXT NOT NULL,
+       body TEXT NOT NULL,
+       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   );
+   ```
+6. Place your Firebase Admin SDK configuration at `firebase-adminsdk.json`.
+7. Run the server:
    ```bash
    uvicorn main:app --reload --host 0.0.0.1 --port 8000
    ```
