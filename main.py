@@ -271,6 +271,46 @@ async def extract_reminders(text: str, memory_id: str, timezone_offset: str = "+
         return []
 
 
+def _group_expense_transactions(transactions: list[dict]) -> list[dict]:
+    """Group 'expense' rows within a single note by (category, currency); keep 'income' and 'split' rows as-is."""
+    grouped_output: list[dict] = []
+    expense_buckets: dict[tuple[str, str], dict] = {}
+    expense_descs: dict[tuple[str, str], list[str]] = {}
+
+    for t in transactions:
+        if (t.get("transaction_type") or "").lower() != "expense":
+            grouped_output.append(t)
+            continue
+
+        cat = (t.get("category") or "Unspecified & Miscellaneous").strip()
+        currency = (t.get("currency") or "INR").strip()
+        key = (cat, currency)
+        try:
+            amt = float(t.get("amount") or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        desc = (t.get("description") or "").strip()
+
+        if key not in expense_buckets:
+            row = dict(t)
+            row["amount"] = round(amt, 2)
+            row["category"] = cat
+            row["currency"] = currency
+            expense_buckets[key] = row
+            expense_descs[key] = [desc] if desc else []
+            grouped_output.append(row)
+        else:
+            expense_buckets[key]["amount"] = round(expense_buckets[key]["amount"] + amt, 2)
+            if desc and desc.lower() not in (d.lower() for d in expense_descs[key]):
+                expense_descs[key].append(desc)
+
+    for key, row in expense_buckets.items():
+        if expense_descs[key]:
+            row["description"] = ", ".join(expense_descs[key])
+
+    return grouped_output
+
+
 async def extract_transactions(text: str, memory_id: str = None, user_id: str = None):
     # Fetch available categories to pass to the LLM
     try:
@@ -504,6 +544,7 @@ async def extract_transactions(text: str, memory_id: str = None, user_id: str = 
                 t["user_id"] = user_id
             valid_transactions.append(t)
         
+        valid_transactions = _group_expense_transactions(valid_transactions)
         inserted_tx = []
         if valid_transactions:
             res = supabase_admin.table("transactions").insert(valid_transactions).execute()
