@@ -3996,6 +3996,8 @@ async def get_admin_audit_summary(
                     "updates": 0,
                     "deletes": 0,
                     "last_active": None,
+                    "last_app_active": None,
+                    "last_app_active_action": None,
                 }
                 user_stats[uid_key] = u_entry
             u_entry["count"] += 1
@@ -4011,6 +4013,13 @@ async def get_admin_audit_summary(
                 u_entry["deletes"] += 1
             if dt is not None and (u_entry["last_active"] is None or dt.isoformat() > u_entry["last_active"]):
                 u_entry["last_active"] = dt.isoformat()
+            if (
+                dt is not None
+                and act in _AUDIT_GROUP_ACTIONS["CLIENT"]
+                and (u_entry["last_app_active"] is None or dt.isoformat() > u_entry["last_app_active"])
+            ):
+                u_entry["last_app_active"] = dt.isoformat()
+                u_entry["last_app_active_action"] = act
 
         # Build complete filter users list from known auth users + seen audit users
         users_filter_map: dict[str, dict] = {}
@@ -4262,6 +4271,27 @@ async def get_admin_audit_summary(
             max_version=max_version,
         )
 
+        # Fetch all-time last ACTIVE in-app usage timestamp (exclude system/DB triggers like reminders)
+        last_user_activity_at = None
+        last_user_activity_action = None
+        if user_id and user_id != "system":
+            if days == 0 and user_id in user_stats:
+                last_user_activity_at = user_stats[user_id].get("last_app_active")
+                last_user_activity_action = user_stats[user_id].get("last_app_active_action")
+            else:
+                last_res = (
+                    supabase_admin.table("audit_logs")
+                    .select("timestamp,action_performed")
+                    .eq("user_id", user_id)
+                    .in_("action_performed", _AUDIT_GROUP_ACTIONS["CLIENT"])
+                    .order("timestamp", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if last_res.data:
+                    last_user_activity_at = last_res.data[0].get("timestamp")
+                    last_user_activity_action = last_res.data[0].get("action_performed")
+
         payload = {
             "status": "success",
             "filters": {
@@ -4284,6 +4314,8 @@ async def get_admin_audit_summary(
                 "avg_version": avg_version,
                 "max_version": max_version,
                 "high_version_events": high_version_events,
+                "last_user_activity_at": last_user_activity_at,
+                "last_user_activity_action": last_user_activity_action,
                 "date_range": {
                     "min_ts": min(timestamps).isoformat() if timestamps else None,
                     "max_ts": max(timestamps).isoformat() if timestamps else None,
